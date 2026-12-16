@@ -1,0 +1,524 @@
+#!/usr/bin/env bash
+# ============================================================================
+# tmux-pick — fuzzy picker for tmux sessions, windows and pane contents
+# ============================================================================
+# <prefix> S and Option+s (no prefix) open it in a popup (.tmux.conf.local).
+# The binding passes the client that pressed the key: display-popup does not
+# expand formats, and a tmux command run from a popup without -c acts on the
+# most recently active client, which may be another one.
+#
+# One fzf list in two modes; ctrl-s (or alt-s) toggles them without closing:
+#   sessions  every session, most recently used first (the one this client
+#             shows last), each followed by its windows; live preview of the
+#             target window's panes
+#   content   every non-blank line of every pane, newest first: its screen
+#             and the last $TMUX_PICK_HISTORY lines of its history, wrapped
+#             lines joined; the preview shows the lines around the hit.
+#             Programs on the alternate screen (Claude Code, nvim) only have
+#             their screen in tmux. The popup is not a pane, so it is never
+#             listed; run from a pane, that pane is left out
+# enter switches this client to the pick. ctrl-t shows it in the session's
+# kitty tab instead, focused or opened by `wt tab`, which falls back to
+# switching this client (the message says why) without kitty remote control.
+# TMUX_PICK_ENTER=tab swaps the two keys. A content pick then puts its pane
+# in copy mode on the matched line (q leaves copy mode): at its position if
+# the line there is still the same, else the line with the same text nearest
+# above it (trimmed history moves lines up); if it has left the history, the
+# pane is left out of copy mode and a message says so.
+# ============================================================================
+set -euo pipefail
+
+TMUX_PICK_HISTORY=${TMUX_PICK_HISTORY:-5000}   # history lines per pane in content mode
+TMUX_PICK_ENTER=${TMUX_PICK_ENTER:-here}       # what enter does: here or tab (ctrl-t: the other)
+TMUX_PICK_WIDTH=${TMUX_PICK_WIDTH:-90%}        # popup size
+TMUX_PICK_HEIGHT=${TMUX_PICK_HEIGHT:-85%}
+case $TMUX_PICK_HISTORY in ''|*[!0-9]*) TMUX_PICK_HISTORY=5000 ;; esac
+
+TAB=$'\t'
+ESC=$'\033'
+MARK=$'\037'   # starts the per-pane lines of the content capture
+CLIENT=${TMUX_PICK_CLIENT:-}
+
+die() { printf 'tmux-pick: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+	cat <<'USAGE'
+tmux-pick — fuzzy picker for tmux sessions, windows and pane contents
+
+  tmux-pick popup <client>                 open the picker in a popup on <client>
+  tmux-pick ui [--client C] [--mode M]     the picker itself (M: sessions, content)
+  tmux-pick list sessions|content [--client C]
+  tmux-pick preview <row>
+  tmux-pick go here|tab <client> <row>     switch <client> / use the kitty tab (wt tab)
+
+Rows are tab-separated: kind (S session, W window, C content line), tmux
+target, line (C: position from the top of the pane's history), label, text.
+
+Keys: enter switch here, ctrl-t kitty tab, ctrl-s / alt-s sessions <-> content,
+ctrl-r refresh, esc close.
+
+Environment:
+  TMUX_PICK_HISTORY  history lines per pane searched in content mode (default 5000)
+  TMUX_PICK_ENTER    tab: enter uses the kitty tab and ctrl-t switches here
+  TMUX_PICK_WIDTH, TMUX_PICK_HEIGHT   popup size (default 90%, 85%)
+  TMUX_PICK_WT       wt to run for the kitty tab (default: the one next to this script)
+USAGE
+}
+
+# Shown in the client's status line (prefix ~ lists past ones): stderr is
+# lost when the popup closes. With SAY_SESSION set (ctrl-t went to that
+# session's kitty tab), on the clients showing it instead, once one has
+# attached.
+SAY_SESSION=
+say() {
+	local cs=$CLIENT c i=0
+	if [ -n "$SAY_SESSION" ]; then
+		while :; do
+			cs=$(tmux list-clients -t "$SAY_SESSION" -F '#{client_name}' 2>/dev/null || true)
+			[ -z "$cs" ] && [ "$i" -lt 10 ] || break
+			i=$((i + 1)); sleep 0.1
+		done
+		[ -n "$cs" ] || cs=$CLIENT
+	fi
+	while IFS= read -r c; do
+		tmux display-message -l -c "$c" -d 8000 "tmux-pick: $*" 2>/dev/null \
+			|| printf 'tmux-pick: %s\n' "$*" >&2
+	done <<<"$cs"
+}
+
+shell_quote() { local s=${1//\'/\'\\\'\'}; printf "'%s'" "$s"; }
+
+# This script with symlinks resolved, for fzf to call back and to find wt.
+self_path() {
+	local src=${BASH_SOURCE[0]} dir
+	while [ -L "$src" ]; do
+		dir=$(cd -P "$(dirname "$src")" && pwd)
+		src=$(readlink "$src")
+		case $src in /*) ;; *) src="$dir/$src" ;; esac
+	done
+	printf '%s/%s\n' "$(cd -P "$(dirname "$src")" && pwd)" "$(basename "$src")"
+}
+SELF=$(self_path)
+
+wt_bin() {
+	if [ -n "${TMUX_PICK_WT:-}" ]; then printf '%s\n' "$TMUX_PICK_WT"
+	elif [ -x "${SELF%/*}/wt" ]; then printf '%s\n' "${SELF%/*}/wt"
+	else command -v wt
+	fi
+}
+
+# <format> expanded for client <name>; display-message -c would expand it for
+# the current client.
+client_info() {
+	tmux list-clients -F "#{client_name}$TAB$2" 2>/dev/null \
+		| awk -F '\t' -v c="$1" '$1 == c { sub(/^[^\t]*\t/, ""); print; exit }' || true
+}
+
+# Id of the pane <target> means (a session's or window's active pane), empty
+# if it is gone: display-message would fall back to another pane.
+pane_of() {
+	local want=
+	case $1 in *.%*) want=${1##*.} ;; %*) want=$1 ;; esac
+	tmux list-panes -t "$1" -F '#{pane_active} #{pane_id}' 2>/dev/null \
+		| awk -v w="$want" '(w == "" && $1 == 1) || $2 == w { print $2; exit }' || true
+}
+
+# split_row <row>: its fields into R_KIND R_TARGET R_LINE R_LABEL R_TEXT (the
+# text may contain tabs; the label loses its indent).
+split_row() {
+	local r=$1
+	R_KIND=${r%%"$TAB"*}; r=${r#*"$TAB"}
+	R_TARGET=${r%%"$TAB"*}; r=${r#*"$TAB"}
+	R_LINE=${r%%"$TAB"*}; r=${r#*"$TAB"}
+	R_LABEL=${r%%"$TAB"*}
+	R_LABEL=${R_LABEL#"${R_LABEL%%[![:space:]]*}"}
+	case $r in *"$TAB"*) R_TEXT=${r#*"$TAB"} ;; *) R_TEXT= ;; esac
+}
+
+# In: "<history size> <height>", then capture-pane -L -F -N rows of a pane.
+# Args: a content row's line (see list_content) and text. Out: "<history
+# size> <height> <row>", <row> where a line with that text starts (wrapped
+# rows joined, runs of spaces and tabs as one space): at the line's position,
+# else the nearest one above it (trimming the history moves lines up), else
+# below; "-" if there is none. A row in the middle of a line never matches.
+FIND_PL='
+my ($abs, $want) = @ARGV;
+sub sq { my $s = shift; $s =~ s/\s+\z//; $s =~ s/[ \t]+/ /g; $s =~ s/\A //; $s }
+$want = sq($want);
+my $head = <STDIN>;
+defined $head or exit 1;
+my ($hs, $h) = split " ", $head;
+my $at = $abs - $hs;
+my ($start, $buf, $open, $best, $rank);
+sub done {
+	return unless defined $start;
+	if (sq($buf) eq $want) {
+		my $r = $start <= $at ? $at - $start : 1e12 + $start - $at;
+		($best, $rank) = ($start, $r) if !defined $rank || $r < $rank;
+	}
+	undef $start;
+}
+while (<STDIN>) {
+	chomp;
+	my ($n, $f, $t) = /^(-?\d+) (\S*) ?(.*)/s or next;
+	if ($open) { $buf .= $t } else { done(); ($start, $buf) = ($n, $t) }
+	$open = index($f, "W") >= 0;
+}
+done();
+print "$hs $h ", (defined $best ? $best : "-"), "\n";
+'
+
+# ---------------------------------------------------------------------------
+# rows
+# ---------------------------------------------------------------------------
+# Sessions by last use, ties by last attach; this client's session goes last
+# (it is always the most recent). Marks: * this client's, + attached elsewhere;
+# * on a window: the session's current one.
+list_sessions() {
+	local cur=
+	if [ -n "$CLIENT" ]; then cur=$(client_info "$CLIENT" '#{session_id}'); fi
+	tmux list-windows -a -F "#{session_activity}$TAB#{session_last_attached}$TAB#{session_id}$TAB#{window_index}$TAB#{session_name}$TAB#{session_windows}$TAB#{session_attached}$TAB#{window_id}$TAB#{window_active}$TAB#{window_panes}$TAB#{window_name}$TAB#{pane_current_command}" \
+		| sort -t "$TAB" -k1,1nr -k2,2nr -k3,3 -k4,4n \
+		| awk -F '\t' -v cur="$cur" '
+			function out(s, row) { if (s == cur) mine = mine row "\n"; else print row }
+			$3 != last {
+				last = $3
+				n = $6 " window" ($6 == 1 ? "" : "s")
+				if ($3 == cur) { m = "*"; n = n ", here" } else if ($7 > 0) { m = "+"; n = n ", attached" } else m = " "
+				out($3, "S\t" $3 "\t\t" m " " $5 "  (" n ")")
+			}
+			{
+				p = $10 > 1 ? "  [" $10 " panes]" : ""
+				out($3, "W\t" $3 ":" $8 "\t\t    " ($9 == 1 ? "*" : " ") " " $5 ":" $4 " " $11 "  (" $12 ")" p)
+			}
+			END { printf "%s", mine }'
+}
+
+# In: a "<MARK><target><TAB><history size><TAB><location>" line per pane, then
+# their capture-pane -L -F rows in the same order ("<n> <flags> <text>", n in
+# -S/-E coordinates, rising by one within a pane; flag W: wraps onto the next
+# row), then "<MARK>ok". Out: C rows, newest first, wrapped rows joined; the
+# line field is n + the history size, a position from the top of the history
+# that stays put while output arrives (until history-limit trims it). Below
+# the cap, the first row gives the exact history size at capture time.
+# Prints nothing and fails without the final "<MARK>ok": no partial lists.
+CONTENT_PL='
+my $cap = shift;
+my (@meta, $tg, $hs, $loc, $prev, $start, $buf, $open, $ok, $out, @l) = ();
+$out = "";
+sub flush {
+	push @l, [$start, $buf] if $open;
+	for my $x (reverse @l) {
+		(my $t = $x->[1]) =~ s/\s+\z//;
+		$out .= "C\t$tg\t" . ($x->[0] + $hs) . "\t$loc\t$t\n" if $t =~ /\S/;
+	}
+	@l = (); $open = 0;
+}
+while (<STDIN>) {
+	chomp;
+	if ($_ eq "\x1fok") { $ok = 1; next }
+	if (/^\x1f(.*)/) { push @meta, [split /\t/, $1, 3]; next }
+	/^(-?\d+) (\S*) ?(.*)/s or next;
+	my ($n, $f, $t) = ($1, $2, $3);
+	if (!defined $prev || $n != $prev + 1) {
+		flush();
+		my $m = shift @meta or exit 3;
+		($tg, $hs, $loc) = @$m;
+		$hs = -$n if -$n < $cap;
+	}
+	$prev = $n;
+	if ($open) { $buf .= $t } else { ($start, $buf) = ($n, $t) }
+	$open = index($f, "W") >= 0;
+	push @l, [$start, $buf] unless $open;
+}
+flush();
+exit 3 unless $ok;
+print $out;
+'
+
+# Panes by window use, newest first, captured in one tmux call: a call per
+# pane, or a display-message per pane in the call, costs several times more.
+# The pane running the picker (TMUX_PANE, or the ui's tty) is left out.
+list_content() {
+	local id tty hs tg loc i out m= r= ids=() metas=() args=()
+	while IFS=$TAB read -r _ id tty hs tg loc; do
+		[ "$id" != "${TMUX_PANE:-}" ] || continue
+		[ -z "${TMUX_PICK_TTY:-}" ] || [ "$tty" != "$TMUX_PICK_TTY" ] || continue
+		[ "${#ids[@]}" -eq 0 ] || args+=(';')
+		ids+=("$id")
+		metas+=("$MARK$tg$TAB$hs$TAB$loc")
+		args+=(capture-pane -p -L -F -N -S "-$TMUX_PICK_HISTORY" -t "$id")
+	done < <(tmux list-panes -a -F "#{window_activity}$TAB#{pane_id}$TAB#{pane_tty}$TAB#{history_size}$TAB#{session_id}:#{window_id}.#{pane_id}$TAB#{session_name}:#{window_index}.#{pane_index}" \
+		| sort -s -t "$TAB" -k1,1nr)
+	[ "${#ids[@]}" -gt 0 ] || return 0
+	{ printf '%s\n' "${metas[@]}"; tmux "${args[@]}" 2>/dev/null && printf '%s\n' "${MARK}ok"; } \
+		| perl -e "$CONTENT_PL" "$TMUX_PICK_HISTORY" && return 0
+	# A pane that closed meanwhile aborts the call: go pane by pane instead.
+	for i in "${!ids[@]}"; do
+		out=$(tmux capture-pane -p -L -F -N -S "-$TMUX_PICK_HISTORY" -t "${ids[$i]}" 2>/dev/null) || continue
+		m="$m${metas[$i]}"$'\n' r="$r$out"$'\n'
+	done
+	printf '%s%s%s\n' "$m" "$r" "${MARK}ok" | perl -e "$CONTENT_PL" "$TMUX_PICK_HISTORY"
+}
+
+cmd_list() {
+	local what=${1:-}
+	[ $# -eq 0 ] || shift
+	while [ $# -gt 0 ]; do
+		case $1 in
+			--client) [ $# -ge 2 ] || die "--client needs a value"; CLIENT=$2; shift 2 ;;
+			*) die "unknown argument '$1' (tmux-pick help)" ;;
+		esac
+	done
+	case $what in
+		sessions) list_sessions ;;
+		content)  list_content ;;
+		*) die "usage: tmux-pick list sessions|content [--client <name>]" ;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# fzf: header, mode switch, preview
+# ---------------------------------------------------------------------------
+capped() {
+	tmux list-panes -a -F '#{history_size}' 2>/dev/null \
+		| awk -v c="$TMUX_PICK_HISTORY" '$1 > c + 0 { f = 1 } END { exit !f }'
+}
+
+# Short lines: the header only gets the width of the list, next to the preview.
+header() {
+	local enter="switch here" other="kitty tab" h
+	if [ "$TMUX_PICK_ENTER" = tab ]; then enter="kitty tab" other="switch here"; fi
+	h="enter: $enter · ctrl-t: $other"$'\n'
+	if [ "$1" = content ]; then
+		h="${h}ctrl-s: sessions · ctrl-r: refresh"
+		h="$h"$'\n'"opens in copy mode on the line (q leaves it)"
+		h="$h"$'\n'"full-screen apps (claude, nvim): screen only"
+		if capped; then h="$h"$'\n'"history capped at $TMUX_PICK_HISTORY lines per pane (TMUX_PICK_HISTORY)"; fi
+	else
+		h="${h}ctrl-s: search pane content · ctrl-r: refresh"
+	fi
+	printf '%s' "$h"
+}
+
+# fzf transform: switch mode (toggle) or reload this one (same), going by the
+# prompt.
+cmd_mode() {
+	local to=sessions
+	case ${FZF_PROMPT:-} in content*) to=content ;; esac
+	if [ "${1:-toggle}" = toggle ]; then
+		if [ "$to" = content ]; then to=sessions; else to=content; fi
+	fi
+	printf 'change-prompt(%s> )+change-header[%s]+reload:%s list %s' \
+		"$to" "$(header "$to")" "$(shell_quote "$SELF")" "$to"
+}
+
+# The visible screen of <pane> with its colours, blank bottom rows dropped,
+# then cut to the last <n> rows (where a shell's prompt is), under a header
+# naming its window (with "pane": the pane).
+preview_pane() {
+	local pane=$1 n=$2 at='#{session_name}:#{window_index}'
+	[ "${3:-}" != pane ] || at="$at.#{pane_index}"
+	tmux display-message -p -t "$pane" "$ESC[1m$at #{window_name} · #{pane_current_command} · #{pane_current_path}$ESC[0m"
+	tmux capture-pane -e -p -t "$pane" | awk -v n="$((n - 1))" -v e="$ESC" '
+		{ l[NR] = $0; s = $0; gsub(e "\\[[0-9;:]*[A-Za-z]", "", s); if (s ~ /[^ \t]/) last = NR }
+		END { from = last - n + 1; if (from < 1) from = 1; for (i = from; i <= last; i++) printf "%s%s[0m\n", l[i], e }'
+}
+
+# The panes of <pane>'s window, active first, sharing the <n> lines (at least
+# 3 each, as many panes as fit).
+preview_window() {
+	local pane=$1 n=$2 per p panes=()
+	while IFS= read -r p; do panes+=("$p"); done < <(tmux list-panes -t "$pane" -F '#{?pane_active,0,1} #{pane_index} #{pane_id}' 2>/dev/null \
+		| sort -k1,1n -k2,2n | awk '{ print $3 }')
+	if [ "${#panes[@]}" -le 1 ]; then preview_pane "$pane" "$n"; return 0; fi
+	per=$((n / ${#panes[@]})); [ "$per" -ge 3 ] || per=3
+	for p in "${panes[@]}"; do
+		[ "$n" -ge "$per" ] || break
+		preview_pane "$p" "$per" pane
+		n=$((n - per))
+	done
+}
+
+# The lines around content line <abs> of <pane>, the hit marked with ▶ if it
+# is still the line there.
+preview_line() {
+	local pane=$1 abs=$2 text=$3 n=$4 hs h w row k at mark
+	read -r hs h w <<<"$(tmux display-message -p -t "$pane" '#{history_size} #{pane_height} #{pane_width}')"
+	row=$((abs - hs)) k=$(((n - 2) / 2)); mark=$row
+	tmux display-message -p -t "$pane" "$ESC[1m#{session_name}:#{window_index}.#{pane_index} #{window_name} · #{pane_current_command}$ESC[0m"
+	if [ "$row" -lt "$((-hs))" ] || [ "$row" -ge "$h" ]; then
+		printf 'This line has left the history of the pane; enter searches for it.\n'
+		return 0
+	fi
+	# From the row above (is the hit the start of a line?) to its last row: a
+	# tab takes up to 8 cells.
+	at=$({ printf '%s %s\n' "$hs" "$h"; tmux capture-pane -p -L -F -N -S "$((row - 1))" -E "$((row + ${#text} * 8 / w + 1))" -t "$pane"; } \
+		| perl -e "$FIND_PL" "$abs" "$text") || at=
+	if [ "${at##* }" != "$row" ]; then
+		printf 'The pane has moved on since the list was made (ctrl-r refreshes); enter searches for the line.\n'
+		mark= k=$(((n - 3) / 2))
+	fi
+	[ "$k" -ge 1 ] || k=1
+	tmux capture-pane -p -e -L -F -S "$((row - k))" -E "$((row + k))" -t "$pane" | awk -v r="$mark" -v e="$ESC" '
+		{
+			t = $0; sub(/^-?[0-9]+ [^ ]* ?/, "", t)
+			on = (r != "" && $1 + 0 == r + 0) || (on && pw)
+			pw = ($2 ~ /W/)
+			printf "%s%s%s[0m\n", (on ? e "[1;33m▶" e "[0m " : "  "), t, e
+		}'
+}
+
+cmd_preview() {
+	local pane n=${FZF_PREVIEW_LINES:-40}
+	split_row "${1:-}"
+	case $R_KIND in S|W|C) ;; *) return 0 ;; esac
+	pane=$(pane_of "$R_TARGET")
+	if [ -z "$pane" ]; then
+		printf 'Gone: %s (ctrl-r refreshes the list)\n' "$R_LABEL"
+		return 0
+	fi
+	if [ "$R_KIND" = C ]; then preview_line "$pane" "$R_LINE" "$R_TEXT" "$n"; else preview_window "$pane" "$n"; fi
+}
+
+# ---------------------------------------------------------------------------
+# actions
+# ---------------------------------------------------------------------------
+# Put <pane> in copy mode on the line <abs> (see list_content) whose text was
+# <text>, centred and marked; FIND_PL picks the row. Copy mode works on a copy
+# of the pane made on entry (refresh-from-pane remakes it if the pane already
+# was in copy mode), so it is made and read in one tmux call, which no output
+# can come between.
+jump() {
+	local pane=$1 abs=$2 text=$3 out hs h row n r
+	out=$(tmux copy-mode -t "$pane" ';' send-keys -X -t "$pane" refresh-from-pane ';' \
+		display-message -p -t "$pane" '#{history_size} #{pane_height}' ';' \
+		capture-pane -p -L -F -N -S - -E - -t "$pane" 2>/dev/null | perl -e "$FIND_PL" "$abs" "$text") || true
+	read -r hs h row <<<"$out"
+	[ -n "${row:-}" ] || return 0
+	if [ "$row" = - ]; then
+		tmux send-keys -X -t "$pane" cancel
+		say "that line has left the history of $R_LABEL"
+		return 0
+	fi
+	# goto-line <n> shows row -n at the top; top-line + cursor-down <r> then
+	# reaches row -n + r.
+	n=$((h / 2 - row))
+	[ "$n" -ge 0 ] || n=0
+	[ "$n" -le "$hs" ] || n=$hs
+	r=$((row + n))
+	tmux send-keys -X -t "$pane" goto-line "$n" ';' send-keys -X -t "$pane" top-line
+	[ "$r" -eq 0 ] || tmux send-keys -X -N "$r" -t "$pane" cursor-down
+	tmux send-keys -X -t "$pane" set-mark
+}
+
+# wt's messages as one line.
+messages() { printf '%s\n' "$1" | sed -e "s/$ESC\[[0-9;]*m//g" -e 's/^==> //' | awk 'NF { printf "%s%s", s, $0; s = "; " }'; }
+
+# Show the row's session in its kitty tab via `wt tab` (given the session id,
+# which never looks like an option), with the row's window or pane selected
+# there. wt prints how it did it last, after its messages.
+go_tab() {
+	local wt out how m rc=0 target=
+	[ "$R_KIND" = S ] || target=$R_TARGET
+	if ! wt=$(wt_bin); then
+		tmux switch-client -c "$CLIENT" -t "$R_TARGET"
+		say "wt not found: switched this client instead"
+		return 0
+	fi
+	out=$("$wt" tab "${R_TARGET%%:*}" ${target:+"$target"} --client "$CLIENT" 2>&1) || rc=$?
+	how=${out##*$'\n'}
+	case $out in *$'\n'*) m=$(messages "${out%$'\n'*}") ;; *) m= ;; esac
+	if [ "$rc" -ne 0 ]; then say "wt tab failed: $(messages "$out")"; return 1; fi
+	# The status line is about as wide as the terminal: the reason, short.
+	case $how in
+		here)
+			case $m in
+				*'without remote control'*) m="kitty has no remote control yet (quit and reopen kitty once)" ;;
+				*'no live kitty remote-control socket'*) m="no kitty remote-control socket (see wt help)" ;;
+				*'could not open a kitty tab'*) m="could not open a kitty tab" ;;
+				'') m="no kitty tab" ;;
+			esac
+			say "$m; switched this client" ;;
+		focused|opened) SAY_SESSION=${R_TARGET%%:*} ;;
+	esac
+	return 0
+}
+
+cmd_go() {
+	local how=${1:-}
+	CLIENT=${2:-}
+	case $how in here|tab) ;; *) die "usage: tmux-pick go here|tab <client> <row>" ;; esac
+	[ -n "$CLIENT" ] || die "usage: tmux-pick go here|tab <client> <row>"
+	split_row "${3:-}"
+	case $R_KIND in S|W|C) ;; *) return 0 ;; esac
+	if [ -z "$(pane_of "$R_TARGET")" ]; then say "gone: $R_LABEL"; return 0; fi
+	if [ "$how" = tab ]; then
+		go_tab || return 0
+	elif ! tmux switch-client -c "$CLIENT" -t "$R_TARGET" 2>/dev/null; then
+		say "could not switch to $R_LABEL"
+		return 0
+	fi
+	if [ "$R_KIND" = C ]; then jump "${R_TARGET##*.}" "$R_LINE" "$R_TEXT"; fi
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# ui / popup
+# ---------------------------------------------------------------------------
+cmd_ui() {
+	local mode=sessions s c here tab enter other
+	while [ $# -gt 0 ]; do
+		case $1 in
+			--client) [ $# -ge 2 ] || die "--client needs a value"; CLIENT=$2; shift 2 ;;
+			--mode)   [ $# -ge 2 ] || die "--mode needs a value"; mode=$2; shift 2 ;;
+			*) die "unknown argument '$1' (tmux-pick help)" ;;
+		esac
+	done
+	case $mode in sessions|content) ;; *) die "unknown mode '$mode' (sessions or content)" ;; esac
+	[ -n "$CLIENT" ] || CLIENT=$(tmux display-message -p '#{client_name}' 2>/dev/null || true)
+	[ -n "$CLIENT" ] || die "no tmux client: run it in tmux, or pass --client <name>"
+	command -v fzf >/dev/null || die "fzf not found"
+	TMUX_PICK_TTY=$(tty 2>/dev/null) || TMUX_PICK_TTY=
+	export TMUX_PICK_CLIENT=$CLIENT TMUX_PICK_TTY
+	s=$(shell_quote "$SELF") c=$(shell_quote "$CLIENT")
+	here="$s go here $c {}" tab="$s go tab $c {}"
+	if [ "$TMUX_PICK_ENTER" = tab ]; then enter=$tab other=$here; else enter=$here other=$tab; fi
+	"$SELF" list "$mode" | fzf --with-shell "$BASH -c" \
+		--layout reverse --tiebreak index --delimiter "$TAB" --with-nth '4..' \
+		--prompt "$mode> " --header "$(header "$mode")" \
+		--preview "$s preview {}" --preview-window 'right,50%,nowrap' \
+		--bind 'every(1):refresh-preview' \
+		--bind "ctrl-s,alt-s:transform:$s mode" \
+		--bind "ctrl-r:transform:$s mode same" \
+		--bind "enter:become:$enter" \
+		--bind "ctrl-t:become:$other" || true
+}
+
+# The popup's shell gets tmux's global environment, not the caller's: pass
+# PATH and the TMUX_PICK_* settings on.
+cmd_popup() {
+	local client=${1:-} pane env v
+	[ -n "$client" ] || die "usage: tmux-pick popup <client>"
+	pane=$(client_info "$client" '#{pane_id}')
+	[ -n "$pane" ] || die "no tmux client $client"
+	env="export PATH=$(shell_quote "$PATH")"
+	for v in TMUX_PICK_HISTORY TMUX_PICK_ENTER TMUX_PICK_WT; do
+		if [ -n "${!v:-}" ]; then env="$env $v=$(shell_quote "${!v}")"; fi
+	done
+	tmux display-popup -c "$client" -t "$pane" -E -w "$TMUX_PICK_WIDTH" -h "$TMUX_PICK_HEIGHT" -T ' tmux-pick ' \
+		"$env; exec $(shell_quote "$SELF") ui --client $(shell_quote "$client")"
+}
+
+# ---------------------------------------------------------------------------
+cmd=${1:-help}; shift || true
+case $cmd in
+	popup)   cmd_popup "$@" ;;
+	ui)      cmd_ui "$@" ;;
+	list)    cmd_list "$@" ;;
+	preview) cmd_preview "$@" ;;
+	go)      cmd_go "$@" ;;
+	mode)    cmd_mode "$@" ;;
+	help|-h|--help) usage ;;
+	*)       die "unknown command '$cmd' (tmux-pick help)" ;;
+esac
