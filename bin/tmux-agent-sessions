@@ -1,0 +1,1010 @@
+#!/usr/bin/env -S python3 -I
+"""Make tmux-resurrect bring back Claude Code / Codex CLI panes as the SAME session.
+
+Why this exists
+---------------
+tmux-resurrect saves each pane's raw command line (from `ps`) and, on restore,
+types it back into the pane's shell. For an AI agent that means `claude` or
+`claude --continue` or the Codex vendor binary path. Those start a *new* (or
+the wrong) conversation, so after a reboot every pane loses its session.
+
+This script runs as resurrect's `@resurrect-hook-post-save-layout` hook. Right
+after resurrect writes the save file, it looks at the live panes, works out
+which conversation each agent pane is in, and swaps the saved command for a
+resume-by-ID command:
+
+    claude --resume <session-id> [session-setup flags]
+    codex resume <thread-id> [session-setup flags]
+
+Wrappers
+--------
+A wrapper is a command (shell function, alias or script) that starts claude
+with its own `--settings <file>`, e.g. to use another account or a proxy. List
+it in ${XDG_CONFIG_HOME:-~/.config}/tmux-agent-sessions/wrappers, one
+"<wrapper-command> <settings-file>" per line (~ allowed, # starts a comment):
+
+    claude-work ~/.claude/work/settings.json
+
+A claude running with that --settings file comes back as
+`cd '<dir>' && claude-work --resume <id> ...`, minus the --settings pair: as
+plain `claude` it would lose whatever else the wrapper sets up. The command
+always starts with `cd`, so @resurrect-processes 'claude codex cd' restores it
+without listing each wrapper. resurrect types it into the pane's shell, so a
+wrapper that is a shell function must be defined in that (interactive) shell.
+
+How a pane is mapped to its conversation
+----------------------------------------
+* Claude Code writes ~/.claude/sessions/<pid>.json (sessionId, cwd, tmux pane).
+  We match the agent process in the pane's process tree by PID, falling back
+  to the pane id recorded in the registry. If the transcript does not exist
+  yet, the session never got a message, so we restore a plain `claude`.
+* Codex keeps threads in ~/.codex/state_5.sqlite. The TUI does not expose its
+  thread id, so we pick the user thread for the TUI's cwd that the app-server
+  daemon currently holds a writer lock on (most recently updated). When several
+  Codex panes share a cwd, threads are paired with panes by process start time.
+  When that is still ambiguous we fall back to `codex resume` (the picker)
+  rather than guess.
+* One-shot runs (`claude -p`, `codex exec`, ...) are blanked so resurrect does
+  not re-run them.
+
+The rewrite must never break a save: it always exits 0. A failed lookup for
+one agent (or for Codex as a whole) only leaves those panes with resurrect's
+raw command; one-shot runs among raw commands are still blanked.
+
+Usage
+-----
+    tmux-agent-sessions rewrite <savefile>
+    tmux-agent-sessions ls [--session NAME]
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from dataclasses import dataclass, field
+
+HOME = os.path.expanduser("~")
+CLAUDE_SESSIONS_DIR = os.path.join(HOME, ".claude", "sessions")
+CLAUDE_PROJECTS_DIR = os.path.join(HOME, ".claude", "projects")
+CODEX_DIR = os.path.join(HOME, ".codex")
+CODEX_DB = os.path.join(CODEX_DIR, "state_5.sqlite")
+CODEX_LOCK_DIR = os.path.join(CODEX_DIR, "thread-writer-locks")
+LOG_FILE = os.path.join(HOME, ".local", "state", "tmux-agent-sessions.log")
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
+                          "tmux-agent-sessions")
+WRAPPERS_FILE = os.path.join(CONFIG_DIR, "wrappers")
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+# Characters that need no quoting in a shell word.
+SAFE_WORD_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./-]+$")
+# A thread may be created a moment before `ps` thinks the process started.
+START_SLACK_SECONDS = 5
+
+# --- flag tables --------------------------------------------------------------
+# Arity: 0 = boolean, 1 = takes one value, "?" = optional value.
+# Flags not listed are treated as booleans and dropped.
+
+CLAUDE_KEEP = {
+    "--model": 1,
+    "--permission-mode": 1,
+    "--dangerously-skip-permissions": 0,
+    "--allow-dangerously-skip-permissions": 0,
+    "--add-dir": 1,
+    "--agent": 1,
+    "--settings": 1,
+    "--mcp-config": 1,
+    "--strict-mcp-config": 0,
+    "--allowed-tools": 1,
+    "--allowedTools": 1,
+    "--disallowed-tools": 1,
+    "--disallowedTools": 1,
+}
+CLAUDE_DROP = {
+    "-c": 0, "--continue": 0,
+    "-r": "?", "--resume": "?",
+    "--session-id": 1, "--fork-session": 0,
+}
+CLAUDE_PRINT_FLAGS = {"-p", "--print"}
+CLAUDE_NON_TUI_SUBCOMMANDS = {
+    "mcp", "config", "doctor", "update", "upgrade", "install", "setup-token",
+    "plugin", "plugins", "migrate-installer", "auth",
+}
+
+CODEX_KEEP = {
+    "-m": 1, "--model": 1,
+    "-s": 1, "--sandbox": 1,
+    "-a": 1, "--ask-for-approval": 1,
+    "-p": 1, "--profile": 1,
+    "-c": 1, "--config": 1,
+    "--search": 0,
+    "-C": 1, "--cd": 1,
+    "--add-dir": 1,
+    "--full-auto": 0,
+    "--yolo": 0,
+    "--dangerously-bypass-approvals-and-sandbox": 0,
+}
+CODEX_DROP = {
+    "-i": 1, "--image": 1,
+    "--last": 0, "--all": 0,
+    "--local-provider": 1, "--enable": 1, "--disable": 1,
+    "--remote": 1, "--remote-auth-token-env": 1,
+}
+CODEX_RESUME_SUBCOMMANDS = {"resume", "fork"}
+CODEX_NON_TUI_SUBCOMMANDS = {
+    "exec", "e", "review", "login", "logout", "mcp", "mcp-server", "app-server",
+    "completion", "sandbox", "debug", "apply", "a", "cloud", "features", "proto",
+    "generate-ts", "responses-api-proxy", "stdio-to-uds", "help",
+}
+
+# Programs that may sit between the pane shell and the agent. Generic ones
+# always pass through; runners/shells only when their args mention an agent,
+# so e.g. `npm run dev` spawning `claude -p` does not count as an agent pane.
+PASS_THROUGH = {"env", "caffeinate", "nice", "nohup", "time", "command"}
+RUNNERS = {"node", "bun", "npx", "npm", "pnpm", "bunx", "yarn", "sh", "bash", "zsh", "dash"}
+WRAPPER_DEPTH = 3
+# Characters that only show up in ps output when a quoted prompt held shell
+# syntax; replaying such a raw line through send-keys would run it.
+SHELL_META = set(";&|<>$`(){}\\*?!#")
+
+
+# --- small helpers --------------------------------------------------------------
+
+def log(msg):
+    """Report to stderr and append to the log file (best effort)."""
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} tmux-agent-sessions: {msg}"
+    print(line, file=sys.stderr)
+    try:
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def run(cmd, c_locale=False):
+    """Run a command and return stdout ("" on failure)."""
+    env = dict(os.environ, LC_ALL="C") if c_locale else None
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, env=env,
+                             errors="surrogateescape", timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return res.stdout
+
+
+def sh_quote(value):
+    """Single-quote a value for the shell, or None if it cannot be saved safely.
+
+    resurrect reads its save file with `read` without -r and splits on tabs, so
+    the command must not contain backslashes, tabs or newlines; and we only use
+    single quotes, so a value containing one is not representable.
+    """
+    if value == "":
+        return "''"
+    if SAFE_WORD_RE.match(value):
+        return value
+    if any(c in value for c in "'\\\t\n\r"):
+        return None
+    return "'" + value + "'"
+
+
+def same_path(a, b):
+    if not a or not b:
+        return a == b
+    return a == b or os.path.realpath(a) == os.path.realpath(b)
+
+
+def is_uuid(s):
+    return bool(s) and bool(UUID_RE.match(s))
+
+
+# --- argv parsing -----------------------------------------------------------------
+
+def scan_args(args, arities):
+    """Yield (flag, value, raw_tokens) for flags and (None, token, [token]) for positionals.
+
+    `arities` maps flag -> 0 / 1 / "?". Supports `--flag=value`. Everything
+    after `--` is positional; `--` itself comes out as ("--", None, ["--"]).
+    """
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            yield tok, None, [tok]
+            for rest in args[i + 1:]:
+                yield None, rest, [rest]
+            return
+        if tok.startswith("-") and len(tok) > 1:
+            name, eq, inline = tok.partition("=")
+            arity = arities.get(name, 0)
+            if eq and name.startswith("--"):
+                yield name, inline, [tok]
+            elif arity == 1 and i + 1 < len(args):
+                yield name, args[i + 1], [tok, args[i + 1]]
+                i += 1
+            elif arity == "?" and i + 1 < len(args) and not args[i + 1].startswith("-"):
+                yield name, args[i + 1], [tok, args[i + 1]]
+                i += 1
+            else:
+                yield name, None, [tok]
+        else:
+            yield None, tok, [tok]
+        i += 1
+
+
+def kept_flags(args, keep, drop):
+    """Return the session-setup flags from `args` as shell-quoted words."""
+    words = []
+    for name, value, _raw in scan_args(args, {**drop, **keep}):
+        if name is None or name not in keep:
+            continue
+        if keep[name] == 0:
+            words.append(name)
+            continue
+        if value is None:
+            continue
+        quoted = sh_quote(value)
+        if quoted is None:
+            log(f"dropping {name}: value cannot be saved safely")
+            continue
+        words.extend([name, quoted])
+    return words
+
+
+def load_wrappers(path=None):
+    """[(wrapper, settings path)] from the wrappers file; [] if there is none.
+
+    A line is "<wrapper-command> <settings-file>". The wrapper must be one
+    plain shell word and the settings path absolute (or ~/...); other lines are
+    logged and skipped. A # at the start of a line or after whitespace starts
+    a comment. A settings file that does not exist is logged but kept.
+    """
+    path = path or WRAPPERS_FILE
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        log(f"cannot read {path}: {exc}")
+        return []
+    wrappers = []
+    for n, line in enumerate(lines, 1):
+        line = re.sub(r"(^|\s)#.*", "", line).strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        settings = os.path.expanduser(parts[1].strip()) if len(parts) == 2 else ""
+        if not SAFE_WORD_RE.match(parts[0]) or not os.path.isabs(settings):
+            if (path, n, line) not in _BAD_WRAPPER_LINES:
+                _BAD_WRAPPER_LINES.add((path, n, line))
+                log(f"{path}:{n}: skipped, want \"<wrapper-command> <absolute or ~/ settings file>\"")
+            continue
+        if not os.path.exists(settings) and (path, n, settings) not in _BAD_WRAPPER_LINES:
+            _BAD_WRAPPER_LINES.add((path, n, settings))
+            log(f"{path}:{n}: {settings} does not exist (kept)")
+        wrappers.append((parts[0], settings))
+    return wrappers
+
+
+_BAD_WRAPPER_LINES = set()   # logged once per run
+
+
+def wrapper_for_settings(value, wrappers):
+    """The wrapper whose settings file a --settings value is (absolute or ~/), or ""."""
+    path = os.path.expanduser(value or "")
+    if not os.path.isabs(path):
+        return ""
+    for wrapper, settings in wrappers:
+        if same_path(path, settings):
+            return wrapper
+    return ""
+
+
+def strip_wrapper_settings(args, wrappers=None):
+    """(wrapper, args): the wrapper whose --settings pair a claude argv (without
+    argv[0]) has ("" if none), and the argv without its --settings pair(s)."""
+    if wrappers is None:
+        wrappers = load_wrappers()
+    wrapper, rest = "", []
+    for name, value, raw in scan_args(args, {**CLAUDE_DROP, **CLAUDE_KEEP}):
+        found = wrapper_for_settings(value, wrappers) if name == "--settings" else ""
+        if found and found == (wrapper or found):
+            wrapper = found
+        else:
+            rest.extend(raw)
+    return wrapper, rest
+
+
+def cd_prefix(cwd):
+    """`cd <cwd> && `, or `cd . && ` when <cwd> is empty or cannot be quoted
+    (resurrect opens the pane in its saved dir anyway)."""
+    quoted = sh_quote(cwd) if cwd else None
+    return f"cd {quoted or '.'} && "
+
+
+def wrapper_command(wrapper, words, cwd):
+    """`cd <cwd> && <wrapper> <words>`. The `cd` puts the line on resurrect's
+    restore list (@resurrect-processes lists cd) whatever the wrapper is called."""
+    return cd_prefix(cwd) + " ".join([wrapper, *words])
+
+
+@dataclass
+class ClaudeArgs:
+    kept: list
+    print_mode: bool = False
+    subcommand: str = ""
+    resume_id: str = ""
+    continued: bool = False
+
+
+def parse_claude_args(args):
+    """Classify a claude argv (without argv[0])."""
+    parsed = ClaudeArgs(kept=kept_flags(args, CLAUDE_KEEP, CLAUDE_DROP))
+    if args and args[0] in CLAUDE_NON_TUI_SUBCOMMANDS:
+        parsed.subcommand = args[0]
+    for name, value, _raw in scan_args(args, {**CLAUDE_DROP, **CLAUDE_KEEP}):
+        if name in CLAUDE_PRINT_FLAGS:
+            parsed.print_mode = True
+        elif name in ("-r", "--resume") and is_uuid(value):
+            parsed.resume_id = value
+        elif name in ("-c", "--continue"):
+            parsed.continued = True
+    return parsed
+
+
+@dataclass
+class CodexArgs:
+    kept: list
+    subcommand: str = ""
+    resume_id: str = ""
+
+
+def parse_codex_args(args):
+    """Classify a codex argv (without argv[0])."""
+    parsed = CodexArgs(kept=kept_flags(args, CODEX_KEEP, CODEX_DROP))
+    positionals = [v for name, v, _ in scan_args(args, {**CODEX_DROP, **CODEX_KEEP}) if name is None]
+    if positionals:
+        first = positionals[0]
+        if first in CODEX_NON_TUI_SUBCOMMANDS:
+            parsed.subcommand = first
+        elif first in CODEX_RESUME_SUBCOMMANDS:
+            parsed.subcommand = first
+            if len(positionals) > 1 and is_uuid(positionals[1]):
+                parsed.resume_id = positionals[1]
+    return parsed
+
+
+# --- live state ------------------------------------------------------------------
+
+@dataclass
+class Proc:
+    pid: int
+    ppid: int
+    start: float
+    argv: list
+
+
+@dataclass
+class Pane:
+    target: str
+    session: str
+    pane_id: str
+    pane_pid: int
+    path: str
+    window_id: str = ""
+
+
+@dataclass
+class Agent:
+    """What we found in a pane and what to restore it with."""
+    pane: Pane
+    kind: str              # claude | codex
+    proc: Proc
+    args: list             # argv without the program name
+    cwd: str = ""
+    session_id: str = ""
+    confidence: str = ""   # exact | heuristic | picker | fresh | neutralized
+    command: str = ""      # "" means neutralized
+    raw: bool = False      # resolving failed: keep resurrect's line (sanitized)
+    wrapper: str = ""      # claude started by this wrapper (see load_wrappers)
+
+
+def list_panes():
+    # ":" separator, path last: tmux forbids ":" in session names, and in a C
+    # locale tmux prints tabs in -F output as "_".
+    fmt = ":".join(["#{session_name}", "#{window_index}", "#{pane_index}", "#{window_id}",
+                    "#{pane_id}", "#{pane_pid}", "#{pane_current_path}"])
+    panes = {}
+    for line in run(["tmux", "list-panes", "-a", "-F", fmt]).splitlines():
+        parts = line.split(":", 6)
+        if len(parts) != 7 or not parts[5].isdigit():
+            continue
+        session, win, idx, window_id, pane_id, pid, path = parts
+        target = f"{session}:{win}.{idx}"
+        panes[target] = Pane(target, session, pane_id, int(pid), path, window_id)
+    return panes
+
+
+def parse_lstart(text):
+    try:
+        return time.mktime(time.strptime(text, "%a %b %d %H:%M:%S %Y"))
+    except ValueError:
+        return 0.0
+
+
+def list_procs():
+    """All processes, one `ps` call. Args are space-split (ps loses quoting)."""
+    procs = {}
+    for line in run(["ps", "-axo", "pid=,ppid=,lstart=,args="], c_locale=True).splitlines():
+        parts = line.split(None, 7)
+        if len(parts) < 8 or not parts[0].isdigit():
+            continue
+        pid, ppid = int(parts[0]), int(parts[1])
+        start = parse_lstart(" ".join(parts[2:7]))
+        procs[pid] = Proc(pid, ppid, start, parts[7].split())
+    return procs
+
+
+def exact_argv(pid):
+    """The process's real argv (ps joins it with spaces and loses quoting), or None.
+
+    macOS: sysctl KERN_PROCARGS2 = int argc, exec path, NUL padding, argv[...].
+    Linux: /proc/<pid>/cmdline.
+    """
+    try:
+        if sys.platform == "darwin":
+            import ctypes
+            import ctypes.util
+            import struct
+            libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+            mib = (ctypes.c_int * 3)(1, 49, pid)          # CTL_KERN, KERN_PROCARGS2
+            size = ctypes.c_size_t(0)
+            if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+                return None
+            buf = ctypes.create_string_buffer(size.value)
+            if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+                return None
+            raw = buf.raw[:size.value]
+            argc = struct.unpack_from("i", raw)[0]
+            rest = raw[4:]
+            rest = rest[rest.find(b"\0"):].lstrip(b"\0")   # skip exec path + padding
+            parts = rest.split(b"\0")[:argc]
+            if argc <= 0 or len(parts) != argc:
+                return None
+        else:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                parts = fh.read().split(b"\0")[:-1]
+            if not parts:
+                return None
+        return [p.decode("utf-8", "surrogateescape") for p in parts]
+    except Exception:
+        return None
+
+
+def children_map(procs):
+    kids = {}
+    for p in procs.values():
+        kids.setdefault(p.ppid, []).append(p.pid)
+    return kids
+
+
+def descendants_bfs(root, kids):
+    """Descendants of `root`, shallowest first."""
+    queue, seen = list(kids.get(root, [])), set()
+    while queue:
+        pid = queue.pop(0)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        yield pid
+        queue.extend(sorted(kids.get(pid, [])))
+
+
+def load_claude_registry():
+    """~/.claude/sessions/<pid>.json -> {pid: entry}. Never touches *.key files."""
+    registry = {}
+    for path in glob.glob(os.path.join(CLAUDE_SESSIONS_DIR, "*.json")):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                entry = json.load(fh)
+            registry[int(entry["pid"])] = entry
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return registry
+
+
+# --- process classification -----------------------------------------------------
+
+def program_args(argv, name):
+    """If argv runs `name` (directly or via node/bun), return its args, else None."""
+    if not argv:
+        return None
+    base = os.path.basename(argv[0])
+    if base == name:
+        return argv[1:]
+    if base in ("node", "bun") and len(argv) > 1:
+        script = argv[1]
+        if os.path.basename(script) in (name, f"{name}.js") or (
+                name == "claude" and "claude-code" in script):
+            return argv[2:]
+    return None
+
+
+def classify_proc(proc, registry):
+    """(kind, args) if `proc` is claude/codex, else None. Args come from the
+    exact argv when available, so quoted prompts keep their boundaries."""
+    if not (proc.pid in registry or program_args(proc.argv, "claude") is not None
+            or program_args(proc.argv, "codex") is not None):
+        return None
+    for argv in (exact_argv(proc.pid), proc.argv):
+        if not argv:
+            continue
+        if proc.pid in registry:
+            args = program_args(argv, "claude")
+            return "claude", args if args is not None else argv[1:]
+        for kind in ("claude", "codex"):
+            args = program_args(argv, kind)
+            if args is not None:
+                return kind, args
+    return None
+
+
+def is_wrapper(argv):
+    if not argv:
+        return False
+    base = os.path.basename(argv[0])
+    if base in PASS_THROUGH:
+        return True
+    return base in RUNNERS and any("claude" in a or "codex" in a for a in argv[1:])
+
+
+def find_agent(pane, procs, kids, registry):
+    """The claude/codex that is the pane's program: a direct child of the pane
+    shell, or reached only through wrappers (env, caffeinate, npx, node, sh -c).
+    An agent deeper inside another program (nvim :terminal, a Makefile) is that
+    program's business; its pane keeps the command resurrect saved."""
+    frontier = sorted(kids.get(pane.pane_pid, []))
+    for _ in range(WRAPPER_DEPTH + 1):
+        nxt = []
+        for pid in frontier:
+            proc = procs.get(pid)
+            if proc is None:
+                continue
+            found = classify_proc(proc, registry)
+            if found:
+                return Agent(pane, found[0], proc, found[1])
+            if is_wrapper(proc.argv):
+                nxt.extend(sorted(kids.get(pid, [])))
+        frontier = nxt
+    return None
+
+
+# --- claude ----------------------------------------------------------------------
+
+def claude_transcript_exists(cwd, session_id):
+    encoded = re.sub(r"[^A-Za-z0-9]", "-", cwd)
+    if os.path.exists(os.path.join(CLAUDE_PROJECTS_DIR, encoded, session_id + ".jsonl")):
+        return True
+    return bool(glob.glob(os.path.join(CLAUDE_PROJECTS_DIR, "*", session_id + ".jsonl")))
+
+
+def is_interactive(entry):
+    return entry.get("kind", "interactive") == "interactive"
+
+
+def claude_registry_entry(agent, procs, kids, registry):
+    """Registry entry for the claude in this pane: by PID (the process itself or
+    a child, e.g. under a node wrapper), else by the exact "session:@win.%pane"
+    it recorded. The registry does not name the tmux server, so the pane id
+    alone is not enough."""
+    for pid in [agent.proc.pid, *descendants_bfs(agent.proc.pid, kids)]:
+        entry = registry.get(pid)
+        if entry and is_interactive(entry):
+            return entry
+    ref = f"{agent.pane.session}:{agent.pane.window_id}.{agent.pane.pane_id}"
+    for pid, entry in registry.items():
+        if pid in procs and entry.get("tmux") == ref and is_interactive(entry):
+            return entry
+    return None
+
+
+def resolve_claude(agent, procs, kids, registry):
+    agent.wrapper, args = strip_wrapper_settings(agent.args)
+    program = agent.wrapper or "claude"
+    parsed = parse_claude_args(args)
+    entry = claude_registry_entry(agent, procs, kids, registry)
+    own_pids = {agent.proc.pid, *descendants_bfs(agent.proc.pid, kids)}
+    registered_tui = entry is not None and any(registry.get(p) is entry for p in own_pids)
+    if (parsed.print_mode or parsed.subcommand) and not registered_tui:
+        agent.confidence = "neutralized"
+        return
+    agent.cwd = (entry or {}).get("cwd") or agent.pane.path
+    session_id = (entry or {}).get("sessionId", "")
+    if session_id and claude_transcript_exists(agent.cwd, session_id):
+        agent.session_id, agent.confidence = session_id, "exact"
+        head = [program, "--resume", session_id]
+    elif session_id:
+        agent.confidence = "fresh"           # registered but never got a message
+        head = [program]
+    elif parsed.resume_id:
+        agent.session_id, agent.confidence = parsed.resume_id, "heuristic"
+        head = [program, "--resume", parsed.resume_id]
+    elif parsed.continued:
+        agent.confidence = "heuristic"
+        head = [program, "--continue"]
+    else:
+        agent.confidence = "fresh"
+        head = [program]
+    agent.command = " ".join(head + parsed.kept)
+
+
+# --- codex -----------------------------------------------------------------------
+
+@dataclass
+class Thread:
+    id: str
+    cwd: str
+    created: float
+    updated: float
+    locked: bool = False
+
+
+@dataclass
+class CodexContext:
+    threads: list = field(default_factory=list)
+
+
+def codex_daemon_pids(procs):
+    return [p.pid for p in procs.values()
+            if p.argv and os.path.basename(p.argv[0]) == "codex" and "app-server" in p.argv]
+
+
+def lsof_cwds_and_locks(pids):
+    """One lsof call: cwd of each pid, and the set of locked Codex thread ids."""
+    cwds, locked = {}, set()
+    if not pids:
+        return cwds, locked
+    out = run(["lsof", "-n", "-P", "-w", "-p", ",".join(map(str, sorted(pids))), "-Fpfn"])
+    pid, fd = None, None
+    lock_prefix = CODEX_LOCK_DIR + os.sep
+    for line in out.splitlines():
+        tag, val = line[:1], line[1:]
+        if tag == "p":
+            pid = int(val) if val.isdigit() else None
+        elif tag == "f":
+            fd = val
+        elif tag == "n":
+            if fd == "cwd" and pid is not None:
+                cwds[pid] = val
+            elif val.startswith(lock_prefix) and val.endswith(".lock"):
+                locked.add(os.path.basename(val)[:-len(".lock")])
+    return cwds, locked
+
+
+def load_codex_threads(cwds, locked):
+    """User (non-subagent, non-archived) threads whose cwd is one of `cwds`."""
+    if not cwds or not os.path.exists(CODEX_DB):
+        return []
+    wanted = set(cwds) | {os.path.realpath(c) for c in cwds}
+    db = sqlite3.connect(f"file:{CODEX_DB}?mode=ro", uri=True, timeout=1)
+    try:
+        marks = ",".join("?" * len(wanted))
+        rows = db.execute(
+            f"""SELECT id, cwd, created_at, updated_at FROM threads
+                WHERE archived = 0 AND cwd IN ({marks})
+                  AND (thread_source = 'user'
+                       OR (thread_source IS NULL AND source NOT LIKE '%subagent%'))
+                  AND id NOT IN (SELECT child_thread_id FROM thread_spawn_edges)""",
+            sorted(wanted)).fetchall()
+    finally:
+        db.close()
+    return [Thread(r[0], r[1], float(r[2] or 0), float(r[3] or 0), r[0] in locked)
+            for r in rows]
+
+
+def assign_threads(agents, threads):
+    """Pair the Codex clients sharing one cwd with threads. Returns {pid: thread}.
+
+    `agents` includes Codex clients outside our panes (other servers, plain
+    terminals): they may own threads in this cwd too.
+
+    Single client: newest locked thread (preferring ones created after it
+    started); with no lock, the newest thread created after it started.
+    Several clients: a client that ran `codex resume <id>` keeps <id> while the
+    daemon still holds it locked (unless two claim it). Then walk the other
+    threads oldest first; a thread belongs to the only still-unpaired client
+    that had started by then. If more than one could own it, stop: the rest
+    get the picker.
+    """
+    locked = [t for t in threads if t.locked]
+    if len(agents) == 1:
+        start = agents[0].proc.start - START_SLACK_SECONDS
+        recent = [t for t in locked if t.created >= start] or locked
+        if not recent:
+            recent = [t for t in threads if t.created >= start]
+        if recent:
+            return {agents[0].proc.pid: max(recent, key=lambda t: t.updated)}
+        return {}
+    result, unpaired = {}, list(agents)
+    claims = {}
+    for agent in agents:
+        hint = parse_codex_args(agent.args).resume_id
+        if hint and any(t.id == hint for t in locked):
+            claims.setdefault(hint, []).append(agent)
+    for hint, claimants in claims.items():
+        if len(claimants) == 1:
+            result[claimants[0].proc.pid] = next(t for t in locked if t.id == hint)
+            unpaired.remove(claimants[0])
+    taken = {t.id for t in result.values()}
+    earliest = min(a.proc.start for a in agents) - START_SLACK_SECONDS
+    pool = locked or [t for t in threads if t.created >= earliest]
+    for thread in sorted(pool, key=lambda t: t.created):
+        if thread.id in taken:
+            continue
+        eligible = [a for a in unpaired if a.proc.start - START_SLACK_SECONDS <= thread.created]
+        if len(eligible) > 1:
+            break
+        if len(eligible) == 1:
+            result[eligible[0].proc.pid] = thread
+            unpaired.remove(eligible[0])
+    return result
+
+
+def resolve_codex_group(agents, threads, others=()):
+    """Resolve all live Codex TUIs in our panes that share one cwd. `others`
+    are Codex clients in the same cwd that are not ours (only used for pairing)."""
+    clients = list(agents) + list(others)
+    matched = assign_threads(clients, threads)
+    taken = {t.id for t in matched.values()}
+    locked_ids = {t.id for t in threads if t.locked}
+    for agent in agents:
+        parsed = parse_codex_args(agent.args)
+        thread = matched.get(agent.proc.pid)
+        start = agent.proc.start - START_SLACK_SECONDS
+        # Only trust the argv id while it is still this pane's live thread
+        # (after /new it is not); with no lock info at all it is the best we have.
+        hint_live = parsed.resume_id and parsed.resume_id not in taken and (
+            parsed.resume_id in locked_ids or not locked_ids)
+        if thread:
+            agent.session_id, agent.confidence = thread.id, "heuristic"
+            head = ["codex", "resume", thread.id]
+        elif hint_live:
+            agent.session_id, agent.confidence = parsed.resume_id, "heuristic"
+            head = ["codex", "resume", parsed.resume_id]
+        elif len(clients) > 1 and any(
+                t.id not in taken and (t.locked or t.created >= start) for t in threads):
+            agent.confidence = "picker"     # it may own one of these; we can't tell which
+            head = ["codex", "resume"]
+        else:
+            agent.confidence = "fresh"
+            head = ["codex"]
+        agent.command = " ".join(head + parsed.kept)
+
+
+def other_codex_clients(procs, kids, agents):
+    """Codex client processes (not the daemon) that are not, and do not belong
+    to, one of our pane agents: e.g. a codex in a plain terminal."""
+    ours = set()
+    for agent in agents:
+        ours.add(agent.proc.pid)
+        ours.update(descendants_bfs(agent.proc.pid, kids))
+    return [Agent(None, "codex", p, p.argv[1:]) for p in procs.values()
+            if p.pid not in ours and p.argv and os.path.basename(p.argv[0]) == "codex"
+            and "app-server" not in p.argv]
+
+
+def resolve_codex(agents, procs, kids):
+    tuis = []
+    for agent in agents:
+        if parse_codex_args(agent.args).subcommand not in ("", *CODEX_RESUME_SUBCOMMANDS):
+            agent.confidence = "neutralized"
+        else:
+            tuis.append(agent)
+    if not tuis:
+        return
+    others = other_codex_clients(procs, kids, agents)
+    pids = [a.proc.pid for a in tuis + others] + codex_daemon_pids(procs)
+    cwds, locked = lsof_cwds_and_locks(pids)
+    for agent in tuis:
+        agent.cwd = cwds.get(agent.proc.pid) or agent.pane.path
+    threads = load_codex_threads({a.cwd for a in tuis}, locked)
+    groups = {}
+    for agent in tuis:
+        groups.setdefault(os.path.realpath(agent.cwd), []).append(agent)
+    for key, group in groups.items():
+        group_threads = [t for t in threads if os.path.realpath(t.cwd) == key]
+        group_others = [o for o in others
+                        if o.proc.pid in cwds and os.path.realpath(cwds[o.proc.pid]) == key]
+        resolve_codex_group(group, group_threads, group_others)
+
+
+# --- putting it together --------------------------------------------------------
+
+def finalize_command(agent, pane_dir):
+    """Add a `cd` when the agent's cwd differs from where resurrect will open the
+    pane, and always for a wrapper (see wrapper_command)."""
+    if agent.confidence == "neutralized" or not agent.command:
+        agent.command = ""
+        return
+    differs = bool(agent.cwd) and not same_path(agent.cwd, pane_dir)
+    if differs and sh_quote(agent.cwd) is not None:
+        agent.command = cd_prefix(agent.cwd) + agent.command
+    elif agent.wrapper:
+        agent.command = cd_prefix(pane_dir) + agent.command
+
+
+def collect_agents(panes):
+    """Detect and resolve agents in the given panes. Returns {target: Agent}."""
+    procs = list_procs()
+    kids = children_map(procs)
+    registry = load_claude_registry()
+    agents = {}
+    for target, pane in panes.items():
+        agent = find_agent(pane, procs, kids, registry)
+        if agent:
+            agents[target] = agent
+    # Each agent (and Codex as a whole) fails on its own: a broken Codex DB
+    # must not cost the Claude panes their resume ids, and vice versa.
+    for agent in agents.values():
+        if agent.kind == "claude":
+            try:
+                resolve_claude(agent, procs, kids, registry)
+            except Exception:
+                agent.raw = True
+                log(f"claude pane {agent.pane.target}: {traceback.format_exc()}")
+    codex = [a for a in agents.values() if a.kind == "codex"]
+    try:
+        resolve_codex(codex, procs, kids)
+    except Exception:
+        for agent in codex:
+            if agent.confidence != "neutralized":
+                agent.raw = True
+        log(f"codex lookup failed: {traceback.format_exc()}")
+    return agents
+
+
+# --- subcommands -----------------------------------------------------------------
+
+def sanitize_raw(command, pane_dir=""):
+    """Make a raw (not rewritten) saved claude/codex command safe to replay.
+
+    @resurrect-processes lists claude and codex, so resurrect would type such a
+    line back in. ps lost the quoting, so a one-shot (`claude -p ...`, `codex
+    exec ...`) or a prompt holding shell syntax would run again; blank those.
+    A claude on a wrapper's settings becomes `cd <pane_dir> && <wrapper> ...`
+    without them. Other commands are returned unchanged.
+    """
+    words = command.split()
+    if not words or os.path.basename(words[0]) not in ("claude", "codex"):
+        return command
+    rest = words[1:]
+    if any(c in SHELL_META for c in command):
+        return ""
+    if os.path.basename(words[0]) == "claude":
+        wrapper, rest = strip_wrapper_settings(rest)
+        if CLAUDE_PRINT_FLAGS & set(rest) or (rest and rest[0] in CLAUDE_NON_TUI_SUBCOMMANDS):
+            return ""
+        if wrapper:
+            return wrapper_command(wrapper, rest, pane_dir)
+    elif rest and rest[0] in CODEX_NON_TUI_SUBCOMMANDS:
+        return ""
+    return command
+
+
+def rewrite_lines(data, agents):
+    """Return save-file bytes with field 11 of agent panes replaced, and raw
+    claude/codex commands of other panes sanitized."""
+    out = []
+    for line in data.splitlines(keepends=True):
+        if not line.startswith(b"pane\t"):
+            out.append(line)
+            continue
+        body = line.rstrip(b"\r\n")
+        ending = line[len(body):]
+        fields = body.split(b"\t")
+        if len(fields) < 11:
+            out.append(line)
+            continue
+        target = b"%s:%s.%s" % (fields[1], fields[2], fields[5])
+        agent = agents.get(target.decode("utf-8", "surrogateescape"))
+        # save.sh writes the dir with a space escaped as "\ "; restore.sh's
+        # `read` (no -r) drops the backslashes, so do the same.
+        pane_dir = re.sub(r"\\(.)", r"\1", fields[7].decode("utf-8", "surrogateescape")[1:])
+        if not agent or agent.raw:
+            raw = b"\t".join(fields[10:]).decode("utf-8", "surrogateescape")
+            if raw.startswith(":"):
+                safe = ":" + sanitize_raw(raw[1:], pane_dir)
+                if safe != raw:
+                    line = b"\t".join(fields[:10] + [safe.encode("utf-8", "surrogateescape")]) + ending
+            out.append(line)
+            continue
+        finalize_command(agent, pane_dir)
+        command = (":" + agent.command).encode("utf-8", "surrogateescape")
+        out.append(b"\t".join(fields[:10] + [command]) + ending)
+    return b"".join(out)
+
+
+def replace_file(savefile, data, new):
+    if new == data:
+        return
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(savefile)),
+                               prefix=".tmux-agent-sessions.")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(new)
+        os.chmod(tmp, os.stat(savefile).st_mode & 0o7777)
+        os.replace(tmp, savefile)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def cmd_rewrite(savefile):
+    data = None
+    try:
+        with open(savefile, "rb") as fh:
+            data = fh.read()
+        replace_file(savefile, data, rewrite_lines(data, collect_agents(list_panes())))
+        return 0
+    except Exception:  # never fail the save
+        log(f"rewrite of {savefile} failed:\n{traceback.format_exc()}")
+    # Fallback: no resume ids, but still never let resurrect replay a one-shot.
+    try:
+        if data is not None:
+            replace_file(savefile, data, rewrite_lines(data, {}))
+            log(f"{savefile}: kept raw commands (one-shot agent runs blanked)")
+    except Exception:
+        log(f"{savefile} left untouched:\n{traceback.format_exc()}")
+    return 0
+
+
+def cmd_ls(session):
+    panes = list_panes()
+    if session is not None:
+        panes = {t: p for t, p in panes.items() if p.session == session}
+    agents = collect_agents(panes)
+    print("target\tkind\tid\tconfidence\tcommand")
+    for target, agent in agents.items():
+        if agent.raw:
+            continue   # lookup failed (logged); nothing reliable to show
+        finalize_command(agent, agent.pane.path)
+        print("\t".join([target, agent.kind, agent.session_id or "-",
+                         agent.confidence, agent.command]))
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="tmux-agent-sessions",
+        description="Rewrite tmux-resurrect saves so Claude Code / Codex panes resume "
+                    "the same session by ID.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Install: set -g @resurrect-hook-post-save-layout "
+               "'\"$HOME/work/dotfiles/bin/tmux-agent-sessions\" rewrite'\n"
+               f"Wrappers (claude started with its own --settings): {WRAPPERS_FILE}, one\n"
+               "\"<wrapper-command> <settings-file>\" per line, restored as "
+               "`cd '<dir>' && <wrapper> --resume <id>`.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_rw = sub.add_parser("rewrite", help="rewrite a resurrect save file in place "
+                                          "(resurrect post-save-layout hook)")
+    p_rw.add_argument("savefile")
+    p_ls = sub.add_parser("ls", help="list agent panes as TSV: target, kind, id, "
+                                     "confidence, command")
+    p_ls.add_argument("--session", help="only panes of this tmux session")
+    args = parser.parse_args(argv)
+    if args.cmd == "rewrite":
+        return cmd_rewrite(args.savefile)
+    return cmd_ls(args.session)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

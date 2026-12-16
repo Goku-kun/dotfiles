@@ -50,6 +50,60 @@ Open `nvim` once. lazy.nvim pulls plugins from `nvim/lazy-lock.json`, mason fetc
 
 Start `tmux` once. gpakosz's config auto-installs tpm and the plugins listed in `.tmux.conf.local` (copycat, cpu, resurrect, continuum) on first launch. To update the upstream later: `git -C ~/.tmux pull`.
 
+## Worktrees (`bin/wt`)
+
+`wt` gives each branch its own git worktree, tmux session and kitty tab. `wt help` lists every command.
+
+The tmux bindings and the resurrect hook for `wt` and `tmux-agent-sessions` in `.tmux.conf.local` call them from `$HOME/work/dotfiles/bin`. With the repo cloned elsewhere, change that path there.
+
+    wt new feature/ABC-123-add-thing [base]   # worktree, setup, agent kickoff, kitty tab
+    wt pr 42                                  # detached review worktree with a review agent
+    wt go [name]                              # focus the worktree's kitty tab, or open one
+    wt kickoff [name]                         # start the agent later (after --no-agent)
+    wt ls, wt rm [name]
+
+`wt new` and `wt pr` create the session with three windows, `nvim`, `shell` and `claude`, and select `claude`. There they type `claude "$(cat '<worktree git dir>/wt-kickoff.md')"` (the command is `$WT_AGENT_CMD`). The prompt comes from `claude/wt-kickoff/new.md` (or `pr.md`): gather the requirements from the linked ticket (whatever issue tracker the project uses), the docs it links and GitHub, then run a workflow that does the work end to end and verifies it by running the code, commit nothing until you ask, and post nothing without your OK. wt types the command into the pane's shell instead of running it, so a shell function or alias works too.
+
+- `--no-agent` leaves the `claude` window empty. `wt kickoff` starts the agent later, and refuses if something other than a shell already runs in that window.
+- `wt go` never starts an agent. If it has to create the session, it gets `nvim` and `shell` only.
+- The kitty tab is titled with the ticket key (`ABC-123`), `PR <n>`, or the worktree name. `wt go` focuses the kitty tab whose tmux client shows the session (whether wt opened it, you attached by hand, or it switched session since), and does nothing when the calling tmux client already shows it. Closing the tab only detaches; the session keeps running.
+- Session names have no repo in them. `wt new`, `wt pr` and `wt kickoff` refuse a session of the same name whose panes are all outside the worktree (a same-named worktree of another repo), so the agent never starts in the wrong repo.
+- Without a live kitty socket, or with `--here` / `WT_KITTY=0`, wt switches or attaches tmux in the current terminal, as it did before.
+
+kitty tabs need remote control, which `kitty/kitty.conf` turns on (`allow_remote_control socket-only`, `listen_on unix:/tmp/kitty`; kitty adds `-<pid>` to the path). kitty only reads `listen_on` at startup, so quit and reopen kitty once after pulling this. Then check:
+
+    kitten @ --to "unix:$(ls -t /tmp/kitty-* | head -1)" ls >/dev/null && echo remote control ok
+
+| Variable | Default | Effect |
+|---|---|---|
+| `WT_AGENT_CMD` | `claude` | command typed into the `claude` window |
+| `WT_AGENT=0` | unset | same as `--no-agent` |
+| `WT_KITTY=0` | unset | same as `--here` |
+| `WT_KITTY_SOCKET` | unset | kitty address tried first, then `$KITTY_LISTEN_ON`, then the newest live `/tmp/kitty-*` |
+| `WT_KICKOFF_DIR` | `claude/wt-kickoff` here | directory with `new.md` and `pr.md`. Placeholders: `{{BRANCH}}`, `{{BASE}}`, `{{WORKTREE}}`, `{{TICKET}}`, `{{PR}}`, `{{PR_URL}}` |
+| `WT_ROOT_BASE` | `~/work/worktrees` | worktrees go in `<base>/<repo>/<branch>` (`git config wt.root <path>` overrides it per repo) |
+
+Per-machine values go in `${XDG_CONFIG_HOME:-~/.config}/wt/config`, outside this repo. wt sources it as bash, so it applies however wt starts (nvim, a tmux popup, an agent), even when that shell's environment is stale. A non-empty environment variable wins over the file, and the file over the default. For example, to use your own agent command and kickoff prompts:
+
+    WT_AGENT_CMD=my-claude
+    WT_KICKOFF_DIR=$HOME/.config/wt/kickoff   # your own new.md and pr.md
+
+Tests: `zsh -f tests/wt/tests.zsh`. They use their own tmux server and stub kitten, gh and agent commands.
+
+`wt tab <session> [window|pane]` does the same for any tmux session, worktree or not: it selects the window or pane, then focuses the session's kitty tab or opens one (titled with the session name).
+
+### Agent sessions across tmux restarts (`bin/tmux-agent-sessions`)
+
+After each tmux-resurrect save, `tmux-agent-sessions` rewrites the saved Claude Code and Codex pane commands to `claude --resume <id>` and `codex resume <id>`, so a restore brings back the same conversations. `tmux-agent-sessions ls` shows what it would restore, and `wt rm` prints it for the session it kills.
+
+If you start claude through a wrapper that passes its own `--settings <file>` (a shell function or script, say for a second account), list it in `${XDG_CONFIG_HOME:-~/.config}/tmux-agent-sessions/wrappers`, outside this repo, one wrapper per line:
+
+    claude-work ~/.claude/work/settings.json
+
+A claude running with that settings file is then restored as `cd '<dir>' && claude-work --resume <id>`, without the `--settings` pair. The line starts with `cd`, so `@resurrect-processes 'claude codex cd'` restores it without listing the wrapper. A wrapper that is a shell function must be defined in the pane's interactive shell.
+
+Tests: `python3 -I tests/tmux-agent-sessions/tests.py`. They fake `ps` and `tmux`, and check what the installed tmux-resurrect would type back.
+
 ## Editing config
 
 Edit `~/.config/<pkg>/...` normally. Because the dir is a symlink, the change shows up in this repo:

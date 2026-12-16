@@ -1,0 +1,1006 @@
+#!/usr/bin/env bash
+# ============================================================================
+# wt — git worktree workflow
+# ============================================================================
+# One worktree per branch, one tmux session per worktree.
+#
+# Layout:
+#   <primary checkout>                    e.g. ~/work/myrepo  (stays on main)
+#   $WT_ROOT_BASE/<repo>/<branch-name>    e.g. ~/work/worktrees/myrepo/feature-ABC-123-add-thing
+#   override per repo with:  git config wt.root <path>
+#
+# Per-machine settings: ${XDG_CONFIG_HOME:-~/.config}/wt/config, if it exists,
+# is sourced as bash assignments of the WT_* variables (see wt help), e.g.
+#   WT_AGENT_CMD=my-claude
+#   WT_KICKOFF_DIR=$HOME/.config/wt/kickoff
+# so they apply however wt is started (nvim, a tmux popup, an agent), even when
+# that shell's environment is stale. Precedence: a non-empty environment
+# variable, then the config file, then the built-in default.
+#
+# Local config files (.env etc.) are copied into each new worktree from the
+# primary. The list is the union of:
+#   1. what the repo's own worktree tooling declares — scripts/worktree.sh
+#      (ENV_FILES array) and .cursor/worktrees.json (setup-worktree copies)
+#   2. auto-discovery of git-ignored .env* / *.local.json files
+# Files tracked by git are skipped (the worktree already has them).
+#
+# Agent sessions (Claude Code / Codex CLI) survive tmux restarts:
+#   - tmux-resurrect saves are rewritten by tmux-agent-sessions so panes come
+#     back as `claude --resume <id>` (or `<wrapper> --resume <id>` for a claude
+#     started by a wrapper it knows) / `codex resume <id>` (see .tmux.conf.local)
+#   - if wt is the one starting the tmux server, it boots a throwaway
+#     single-pane session and waits for continuum's auto-restore to finish
+#     before creating anything, so the saved sessions are restored "from
+#     scratch" (and an existing worktree session is reused, not recreated)
+#   - wt rm prints the agent sessions of the session it kills, with the
+#     command to resume each one later
+#
+# Each worktree gets its own kitty tab, and new/pr start an agent in it:
+#   - wt new / wt pr create the session with three windows (nvim, shell,
+#     claude), select claude, and type the agent command ($WT_AGENT_CMD,
+#     default claude; typed into the pane's shell, so a shell function or
+#     alias works too) with a kickoff prompt: gather the requirements (ticket,
+#     linked docs, GitHub), then run a workflow end to end. The prompt is
+#     rendered from $WT_KICKOFF_DIR/{new,pr}.md (default: claude/wt-kickoff
+#     in the dotfiles next to this script) into <worktree git dir>/wt-kickoff.md.
+#     --no-agent / WT_AGENT=0 keep the claude window empty; wt kickoff starts
+#     the agent later
+#   - wt new / pr / go then focus the kitty tab showing the session (the one
+#     running a tmux client of it, however it got there), or launch one that
+#     attaches to it, through kitty's remote control socket ($WT_KITTY_SOCKET,
+#     $KITTY_LISTEN_ON, newest live /tmp/kitty-*; needs allow_remote_control +
+#     listen_on in kitty.conf).
+#     Without a live socket, with --here or WT_KITTY=0, they switch/attach
+#     tmux in the current terminal instead; if the calling tmux client already
+#     shows the session they do nothing
+#   - new / pr / kickoff refuse a session of the same name whose panes are all
+#     outside the worktree (a same-named worktree of another repo)
+#   - wt tab does the same for any tmux session, worktree or not, after
+#     selecting a window or pane of it
+# ============================================================================
+set -euo pipefail
+
+die()  { printf 'wt: %s\n' "$*" >&2; exit 1; }
+info() { printf '\033[1;34m==>\033[0m %s\n' "$*" >&2; }
+
+WT_CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/wt/config"
+WT_CONFIG_VARS="WT_ROOT_BASE WT_AGENT_CMD WT_AGENT WT_KITTY WT_KITTY_SOCKET WT_KICKOFF_DIR WT_KITTY_TIMEOUT WT_RESTORE_TIMEOUT"
+
+# Source the config file, then put back every WT_* variable the environment
+# set (non-empty), so the environment wins over the file. Sourced at top
+# level, not in a function, so `declare`/`typeset` lines in it set globals.
+_wt_env=()
+if [ -f "$WT_CONFIG_FILE" ]; then
+	[ -r "$WT_CONFIG_FILE" ] || die "cannot read $WT_CONFIG_FILE"
+	for _wt_v in $WT_CONFIG_VARS; do
+		if [ -n "${!_wt_v:-}" ]; then _wt_env+=("$_wt_v=${!_wt_v}"); fi
+	done
+	"$BASH" -n "$WT_CONFIG_FILE" || die "syntax error in $WT_CONFIG_FILE"
+	# Sourced without -e/-u, its exit status ignored: a failing line (say
+	# `[ -d x ] && WT_...=y`) or an unset variable in it must not stop wt.
+	set +eu
+	# shellcheck disable=SC1090
+	. "$WT_CONFIG_FILE"
+	set -eu
+	for _wt_v in ${_wt_env[@]+"${_wt_env[@]}"}; do
+		printf -v "${_wt_v%%=*}" '%s' "${_wt_v#*=}"
+	done
+fi
+unset _wt_v _wt_env
+
+WT_ROOT_BASE="${WT_ROOT_BASE:-$HOME/work/worktrees}"
+WT_AGENT_CMD="${WT_AGENT_CMD:-claude}"
+WT_KITTY_TIMEOUT=${WT_KITTY_TIMEOUT:-2}   # seconds per kitty remote-control call
+
+usage() {
+	cat <<'USAGE'
+wt — git worktree workflow (one worktree per branch, one tmux session per worktree)
+
+  wt new <branch> [base] [--no-agent] [--here]
+                           create worktree (tracks origin/<branch> if it exists,
+                           else branches off <base>, default origin/HEAD), setup,
+                           session with nvim/shell/claude windows, start the agent
+                           with the kickoff prompt in claude, open its kitty tab
+  wt pr <number> [--no-agent] [--here]
+                           check out a PR branch in a detached review worktree,
+                           same layout, the agent gets the PR-review kickoff prompt
+  wt go [name] [--here]    focus the worktree's kitty tab, or open one (fzf picker
+                           if no name; nothing to do if this tmux client already
+                           shows it); a session wt creates here has nvim + shell
+                           and no agent
+  wt kickoff [name]        start the agent with the kickoff prompt in the claude
+                           window (created if missing); refuses if it is busy or
+                           not in the worktree
+  wt tab <session> [window|pane] [--here] [--client <name>]
+                           any tmux session (name or $id): select the window or
+                           pane, then show the session like go does; prints
+                           already, focused, opened, here or ready
+  wt ls                    list worktrees + tmux session state
+  wt rm [name] [--force]   kill session, remove worktree, offer to delete branch
+                           (prints the session's claude/codex resume commands first)
+  wt setup [name]          copy local config files from primary + install deps
+  wt sync-env [name]       re-copy local config files from primary
+  wt env                   show which files setup would copy, and why
+  wt root | path <branch>  print worktree root / target path (used by neovim)
+  wt primary               print the primary checkout path
+
+Options (anywhere after the command):
+  --no-agent   create the claude window but start nothing in it
+  --here       switch/attach tmux in this terminal instead of using a kitty tab
+  --client <name>  (go, tab) the tmux client that "this terminal" means; needed
+               from a popup, where tmux would pick the most recently active one
+
+Environment (or the config file below):
+  WT_AGENT_CMD      agent command typed into the claude window's shell (default: claude;
+                    a shell function or alias works too)
+  WT_AGENT=0        same as --no-agent
+  WT_KITTY=0        same as --here
+  WT_KITTY_SOCKET   kitty remote-control address, tried first (e.g. unix:/tmp/kitty-1234);
+                    then $KITTY_LISTEN_ON, then the newest live /tmp/kitty-* socket
+  WT_KICKOFF_DIR    kickoff prompt templates (new.md, pr.md); default: claude/wt-kickoff
+                    in the dotfiles this script lives in
+  WT_ROOT_BASE      where worktrees go, as <base>/<repo>/<branch> (default: ~/work/worktrees)
+
+Config file: ${XDG_CONFIG_HOME:-~/.config}/wt/config, sourced as bash if it exists, holds
+per-machine values of the variables above, e.g.
+  WT_AGENT_CMD=my-claude
+  WT_KICKOFF_DIR=$HOME/.config/wt/kickoff
+It applies however wt is started (nvim, a tmux popup, an agent). A non-empty environment
+variable wins over the file, and the file over the built-in default.
+
+kitty tabs need remote control in kitty.conf (restart kitty once after adding it):
+  allow_remote_control socket-only
+  listen_on unix:/tmp/kitty
+Without a live socket wt falls back to switch-client / attach in the current terminal.
+
+Session names have no repo in them: new, pr and kickoff refuse a session of the
+same name whose panes are all outside the worktree (another repo's worktree).
+
+If wt starts the tmux server, it first lets tmux-continuum restore the saved
+sessions (claude/codex panes resume by ID via tmux-agent-sessions).
+USAGE
+}
+
+# ---------------------------------------------------------------------------
+# repo discovery (works from the primary or from any worktree)
+# ---------------------------------------------------------------------------
+primary_dir() {
+	local common
+	common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
+		|| die "not inside a git repository"
+	dirname "$common"
+}
+repo_name()      { basename "$(primary_dir)"; }
+branch_to_name() { printf '%s\n' "${1//\//-}"; }
+session_name()   { local n=$1; n=${n//./_}; n=${n//:/_}; printf '%s\n' "$n"; }
+
+wt_root() {
+	local override
+	override=$(git config --get wt.root 2>/dev/null || true)
+	if [ -n "$override" ]; then
+		printf '%s\n' "${override/#\~/$HOME}"
+	else
+		printf '%s/%s\n' "$WT_ROOT_BASE" "$(repo_name)"
+	fi
+}
+
+default_base() {
+	local ref
+	ref=$(git -C "$(primary_dir)" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) \
+		|| ref="origin/main"
+	printf '%s\n' "$ref"
+}
+
+# name<TAB>path<TAB>branch   (primary first)
+list_all() {
+	git -C "$(primary_dir)" worktree list --porcelain | awk '
+		/^worktree /{ path = substr($0, 10) }
+		/^branch /  { branch = substr($0, 8); sub("refs/heads/", "", branch) }
+		/^detached/ { branch = "(detached)" }
+		/^$/ { if (path != "") { n = path; sub(".*/", "", n); print n "\t" path "\t" branch }
+		       path = ""; branch = "" }
+		END { if (path != "") { n = path; sub(".*/", "", n); print n "\t" path "\t" branch } }'
+}
+
+resolve() {
+	local q=$1 name path branch
+	if [ -d "$q" ]; then (cd "$q" && pwd -P); return; fi
+	while IFS=$'\t' read -r name path branch; do
+		if [ "$name" = "$q" ] || [ "$branch" = "$q" ] || [ "$name" = "$(branch_to_name "$q")" ]; then
+			printf '%s\n' "$path"; return
+		fi
+	done < <(list_all)
+	die "no worktree matching '$q' (see: wt ls)"
+}
+
+pick() {
+	local prompt=${1:-worktree} line
+	if command -v fzf >/dev/null; then
+		line=$(list_all | fzf --prompt="$prompt> " --delimiter=$'\t' --with-nth=1,3 \
+			--preview 'git -C {2} status --short --branch | head -40' --preview-window=right:50%) || return 1
+		printf '%s\n' "$line" | cut -f2
+	else
+		local -a paths=() names=()
+		while IFS=$'\t' read -r name path branch; do names+=("$name  [$branch]"); paths+=("$path"); done < <(list_all)
+		PS3="$prompt: "
+		select choice in "${names[@]}"; do
+			[ -n "$choice" ] && { printf '%s\n' "${paths[$((REPLY - 1))]}"; return; }
+		done
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# local config files: repo-declared list ∪ auto-discovery
+# ---------------------------------------------------------------------------
+
+# What the repo's own worktree tooling says must be carried over.
+# Keeps us in sync with the repo's own list instead of duplicating it here.
+repo_declared_env_files() {
+	local src=$1
+	if [ -f "$src/scripts/worktree.sh" ]; then
+		sed -n '/^ENV_FILES=(/,/^)/p' "$src/scripts/worktree.sh" \
+			| grep -oE '"[^"]+"' | tr -d '"' || true
+	fi
+	if [ -f "$src/.cursor/worktrees.json" ]; then
+		grep -oE '\$ROOT_WORKTREE_PATH/[^ "]+' "$src/.cursor/worktrees.json" \
+			| sed 's|^\$ROOT_WORKTREE_PATH/||' || true
+	fi
+}
+
+# Git-ignored files that look like local config.
+discovered_env_files() {
+	git -C "$1" status --ignored --porcelain \
+		| awk '/^!! /{ print substr($0, 4) }' \
+		| grep -Ev '/$' \
+		| grep -Ev '(^|/)(node_modules|dist|lib|\.next|\.turbo)/' \
+		| grep -E '(^|/)(\.env|\.env\.[^/]+|[^/]*\.local\.json)$' \
+		| grep -Ev '\.(example|sample)$' || true
+}
+
+env_file_list() {
+	{ repo_declared_env_files "$1"; discovered_env_files "$1"; } | sed '/^$/d' | sort -u
+}
+
+copy_env() {
+	local src=$1 dst=$2 f copied=0 tracked=0 absent=0 note=""
+	while IFS= read -r f; do
+		if [ ! -e "$src/$f" ]; then absent=$((absent + 1)); continue; fi
+		if git -C "$src" ls-files --error-unmatch "$f" >/dev/null 2>&1; then
+			tracked=$((tracked + 1)); continue
+		fi
+		mkdir -p "$dst/$(dirname "$f")"
+		cp -R "$src/$f" "$dst/$f"
+		printf '    %s\n' "$f" >&2
+		copied=$((copied + 1))
+	done < <(env_file_list "$src")
+	[ "$tracked" -gt 0 ] && note="$note, $tracked tracked"
+	[ "$absent"  -gt 0 ] && note="$note, $absent absent"
+	info "copied $copied local config file(s) from $(basename "$src")${note:+ (${note#, })}"
+}
+
+cmd_env() {
+	local src f
+	src=$(primary_dir)
+	printf '%-9s %s\n' STATUS FILE
+	while IFS= read -r f; do
+		if [ ! -e "$src/$f" ];                                            then printf '%-9s %s\n' absent  "$f"
+		elif git -C "$src" ls-files --error-unmatch "$f" >/dev/null 2>&1; then printf '%-9s %s\n' tracked "$f"
+		else                                                                   printf '%-9s %s\n' copy    "$f"; fi
+	done < <(env_file_list "$src")
+}
+
+install_deps() {
+	local dir=$1
+	(
+		set +u
+		cd "$dir"
+		[ -d "$HOME/Library/pnpm" ] && PATH="$HOME/Library/pnpm:$PATH"
+		if [ -s "$HOME/.nvm/nvm.sh" ] && [ -f .nvmrc ]; then
+			# shellcheck disable=SC1091
+			. "$HOME/.nvm/nvm.sh"
+			nvm use >/dev/null 2>&1 || nvm install >/dev/null
+		fi
+		if [ -f pnpm-lock.yaml ]; then
+			info "pnpm install (frozen lockfile, prefer offline)"
+			pnpm install --frozen-lockfile --prefer-offline
+		elif [ -f package-lock.json ]; then
+			info "npm ci"; npm ci
+		elif [ -f yarn.lock ]; then
+			info "yarn install"; yarn install --frozen-lockfile
+		fi
+	)
+}
+
+cmd_setup() {
+	local dir primary
+	dir=$(resolve "${1:-$PWD}")
+	primary=$(primary_dir)
+	[ "$dir" = "$primary" ] && die "refusing to run setup on the primary checkout"
+	copy_env "$primary" "$dir"
+	install_deps "$dir"
+	info "setup done: $dir"
+}
+
+cmd_sync_env() {
+	local dir; dir=$(resolve "${1:-$PWD}")
+	[ "$dir" = "$(primary_dir)" ] && die "refusing to sync into the primary checkout"
+	copy_env "$(primary_dir)" "$dir"
+}
+
+# ---------------------------------------------------------------------------
+# tmux server bootstrap — let continuum restore before wt creates anything
+# ---------------------------------------------------------------------------
+# If wt is the first thing to start the tmux server and immediately creates
+# its 2-pane session, continuum's (async) auto-restore no longer restores
+# "from scratch": resurrect treats the existing panes as already there and
+# the wt session collides with the saved one. So: boot a single-pane
+# placeholder session, wait for the post-restore-all hook to set
+# @wt-restored, then drop the placeholder.
+WT_BOOT_SESSION=__wt_boot
+WT_RESTORE_TIMEOUT=${WT_RESTORE_TIMEOUT:-45}   # seconds
+WT_BOOTED=0
+
+# Global tmux option value, empty when unset (never fails under set -e).
+tmux_opt() { tmux show-options -gqv "$1" 2>/dev/null || true; }
+
+# True if some session other than the boot placeholder exists.
+other_sessions_exist() {
+	tmux list-sessions -F '#{session_name}' 2>/dev/null \
+		| awk -v b="$WT_BOOT_SESSION" '$0 != b { f = 1 } END { exit !f }'
+}
+
+# Path of resurrect's `last` save, empty if none. Same (single-dir) lookup as
+# resurrect: @resurrect-dir, else ~/.tmux/resurrect if it exists, else
+# $XDG_DATA_HOME/tmux/resurrect.
+resurrect_last_file() {
+	local dir
+	dir=$(tmux_opt @resurrect-dir)
+	if [ -n "$dir" ]; then
+		dir=${dir//\$HOME/$HOME}; dir=${dir//\~/$HOME}
+	elif [ -d "$HOME/.tmux/resurrect" ]; then
+		dir="$HOME/.tmux/resurrect"
+	else
+		dir="${XDG_DATA_HOME:-$HOME/.local/share}/tmux/resurrect"
+	fi
+	if [ -e "$dir/last" ]; then printf '%s\n' "$dir/last"; fi
+}
+
+# Kill the boot placeholder once a real session exists (moving any client
+# attached to it over to <target> first — normally there is none).
+drop_boot_session() {
+	local target=${1:-} c
+	tmux has-session -t "=$WT_BOOT_SESSION" 2>/dev/null || return 0
+	other_sessions_exist || return 0
+	if [ -z "$target" ]; then
+		target=$(tmux list-sessions -F '#{session_name}' \
+			| awk -v b="$WT_BOOT_SESSION" '$0 != b && !n { print; n = 1 }')
+	fi
+	while IFS= read -r c; do
+		if [ -n "$c" ]; then tmux switch-client -c "$c" -t "=$target:" 2>/dev/null || true; fi
+	done < <(tmux list-clients -t "=$WT_BOOT_SESSION" -F '#{client_name}' 2>/dev/null || true)
+	tmux kill-session -t "=$WT_BOOT_SESSION" 2>/dev/null || true
+}
+
+ensure_server() {
+	local last hooked=1 i=0 max=$((WT_RESTORE_TIMEOUT * 2))
+	tmux list-sessions >/dev/null 2>&1 && return 0
+
+	# No server yet. Start one with a single pane so resurrect restores from
+	# scratch; options (@resurrect-dir etc.) are only readable once it runs.
+	tmux new-session -d -s "$WT_BOOT_SESSION" || die "could not start the tmux server"
+	WT_BOOTED=1
+	# Ctrl-C during the wait must not leave the placeholder behind (resurrect
+	# would save it). If it is the only session, killing it just stops the
+	# server we started.
+	trap 'drop_boot_session; tmux kill-session -t "=$WT_BOOT_SESSION" 2>/dev/null; exit 130' INT TERM
+	last=$(resurrect_last_file)
+	if [ -z "$last" ] || [ "$(tmux_opt @continuum-restore)" != on ]; then
+		return 0   # nothing will be restored; placeholder is dropped by the caller
+	fi
+	case $(tmux_opt @resurrect-hook-post-restore-all) in
+		*wt-restored*) ;;
+		*) hooked=0 ;;   # no completion signal: settle for "sessions appeared"
+	esac
+
+	info "waiting for tmux-continuum to restore saved sessions (up to ${WT_RESTORE_TIMEOUT}s)"
+	while [ "$i" -lt "$max" ]; do
+		tmux has-session 2>/dev/null || break
+		if [ "$(tmux_opt @wt-restored)" = 1 ]; then break; fi
+		if [ "$hooked" -eq 0 ] && other_sessions_exist; then sleep 2; break; fi
+		sleep 0.5
+		i=$((i + 1))
+	done
+	if [ "$i" -ge "$max" ]; then
+		info "warning: tmux-continuum restore did not finish within ${WT_RESTORE_TIMEOUT}s; continuing"
+	fi
+	drop_boot_session
+}
+
+# Print the claude/codex sessions running in <session> (via
+# tmux-agent-sessions, if installed) so their IDs survive killing it.
+# Informational only: never fails (callers also add `|| true`).
+show_agent_sessions() {
+	local session=$1 out table
+	command -v tmux-agent-sessions >/dev/null || return 0
+	tmux has-session -t "=$session" 2>/dev/null || return 0
+	out=$(tmux-agent-sessions ls --session "$session" 2>/dev/null) || return 0
+	[ "$(printf '%s\n' "$out" | sed '/^$/d' | wc -l)" -gt 1 ] || return 0
+	info "agent sessions in this tmux session (resume later with the command shown):"
+	# BSD column fails ("line too long") past ~2k chars, e.g. many --allowed-tools.
+	table=$(printf '%s\n' "$out" | column -t -s $'\t' 2>/dev/null) || table=$out
+	printf '%s\n' "$table" | sed 's/^/    /' >&2 || true
+}
+
+# ---------------------------------------------------------------------------
+# sessions, kitty tabs, agent kickoff
+# ---------------------------------------------------------------------------
+OPT_AGENT=1 OPT_HERE=0 OPT_CLIENT=
+ARGS=()
+AGENT_ERR=
+KITTY_BIN=
+OPENED=   # how open_session showed the session: already, focused, opened, here, ready
+KO_WORKTREE='' KO_BRANCH='' KO_BASE='' KO_PR='' KO_PR_URL='' KO_TICKET=''
+TICKET_RE='[[:upper:]][[:upper:][:digit:]]+-[[:digit:]]+'
+TICKET_LEAD_RE="^([^/[:space:]]*/)?($TICKET_RE)"   # at the start, or right after a branch prefix
+PR_NAME_RE='^pr-([0-9]+)-'
+
+# parse_args "<allowed flags>" args...: positionals into ARGS; flags may be anywhere.
+parse_args() {
+	local allowed=$1 a; shift
+	ARGS=()
+	while [ $# -gt 0 ]; do
+		a=$1; shift
+		case $a in
+			-*)
+				case " $allowed " in
+					*" ${a%%=*} "*) ;;
+					*) die "unknown option '$a' for wt $cmd (wt help)" ;;
+				esac
+				case $a in
+					--no-agent) OPT_AGENT=0 ;;
+					--here)     OPT_HERE=1 ;;
+					--client=*) OPT_CLIENT=${a#*=} ;;
+					--client)
+						[ $# -gt 0 ] || die "--client needs a tmux client name"
+						OPT_CLIENT=$1; shift ;;
+					*) die "unknown option '$a' for wt $cmd (wt help)" ;;
+				esac ;;
+			*) ARGS+=("$a") ;;
+		esac
+	done
+}
+
+agent_wanted() { [ "$OPT_AGENT" -eq 1 ] && [ "${WT_AGENT:-1}" != 0 ]; }
+
+# Dotfiles dir of the real wt script (symlinks resolved), so a symlink to it
+# (e.g. ~/.local/bin/wt) still finds the kickoff templates next to it.
+wt_home() {
+	local src=${BASH_SOURCE[0]} dir
+	while [ -L "$src" ]; do
+		dir=$(cd -P "$(dirname "$src")" && pwd)
+		src=$(readlink "$src")
+		case $src in /*) ;; *) src="$dir/$src" ;; esac
+	done
+	(cd -P "$(dirname "$src")/.." && pwd)
+}
+kickoff_dir() { printf '%s\n' "${WT_KICKOFF_DIR:-$(wt_home)/claude/wt-kickoff}"; }
+
+# First ticket key (e.g. ABC-123) found in the arguments, tried in order. A
+# key that leads one ("ABC-1: x", feature/ABC-1-x) beats a key-like token
+# further in, such as the UTF-8 in "Support UTF-8 (ABC-1)".
+ticket_key() {
+	local s
+	for s in "$@"; do
+		if [[ $s =~ $TICKET_LEAD_RE ]]; then printf '%s\n' "${BASH_REMATCH[2]}"; return 0; fi
+	done
+	for s in "$@"; do
+		if [[ $s =~ $TICKET_RE ]]; then printf '%s\n' "${BASH_REMATCH[0]}"; return 0; fi
+	done
+}
+
+# PR number of a pr-<number>-<branch> review worktree name, else nothing.
+pr_number() {
+	if [[ $1 =~ $PR_NAME_RE ]]; then printf '%s\n' "${BASH_REMATCH[1]}"; fi
+}
+
+# number<TAB>headRefName<TAB>url<TAB>title, in one gh call.
+pr_info() {
+	(cd "$(primary_dir)" && gh pr view "$1" --json number,headRefName,url,title \
+		-q '[.number, .headRefName, .url, .title] | @tsv')
+}
+
+# kitty tab title: "PR <n>" for review worktrees, else the branch's ticket key,
+# else the worktree name.
+tab_title() {
+	local name branch v
+	name=$(basename "$1")
+	v=$(pr_number "$name")
+	if [ -n "$v" ]; then printf 'PR %s\n' "$v"; return 0; fi
+	branch=$(git -C "$1" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+	v=$(ticket_key "${branch:-$name}")
+	printf '%s\n' "${v:-$name}"
+}
+
+is_shell() {
+	case ${1#-} in
+		sh|bash|zsh|fish|dash|ksh|mksh|tcsh|csh|nu|xonsh) return 0 ;;
+	esac
+	return 1
+}
+
+shell_quote() { local s=${1//\'/\'\\\'\'}; printf "'%s'" "$s"; }
+
+# True if <path> is <dir> or below it. tmux reports pane paths with symlinks
+# resolved, so <dir> is resolved too.
+under_dir() {
+	local dir
+	dir=$(cd -P "$2" 2>/dev/null && pwd) || return 1
+	case $1 in "$dir"|"$dir"/*) return 0 ;; esac
+	return 1
+}
+
+# Session names carry no repo, so one named after this worktree can belong to
+# a same-named worktree of another repo. new/pr/kickoff (layout "agent") must
+# not start an agent in it or show it: die unless a pane of it is in <dir>.
+own_session_or_die() {
+	local dir=$1 session=$2 layout=$3 p
+	[ "$layout" = agent ] || return 0
+	while IFS= read -r p; do
+		if under_dir "$p" "$dir"; then return 0; fi
+	done < <(tmux list-panes -s -t "=$session" -F '#{pane_current_path}' 2>/dev/null || true)
+	p=$(tmux display-message -p -t "=$session:" '#{session_path}' 2>/dev/null || true)
+	die "tmux session $session is in ${p:-another directory}, not $dir (same worktree name in another repo?); kill or rename it, then run: wt kickoff $(basename "$dir")"
+}
+
+# Make sure the worktree's session exists. A session wt creates gets nvim +
+# shell, and with layout "agent" (new/pr/kickoff) also claude, selected.
+ensure_session() {
+	local dir=$1 session=$2 layout=$3 win
+	if tmux has-session -t "=$session" 2>/dev/null; then
+		own_session_or_die "$dir" "$session" "$layout"
+		return 0
+	fi
+	ensure_server
+	if tmux has-session -t "=$session" 2>/dev/null; then
+		info "tmux session $session restored from the last save"
+	else
+		info "starting tmux session $session"
+		tmux new-session -d -s "$session" -c "$dir" -n nvim
+		tmux send-keys -t "=$session:^" 'nvim' Enter
+		tmux new-window -t "=$session" -c "$dir" -n shell
+		if [ "$layout" = agent ]; then
+			win=$(tmux new-window -P -F '#{window_id}' -t "=$session" -c "$dir" -n claude)
+			tmux select-window -t "$win"
+		else
+			tmux select-window -t "=$session:^"
+		fi
+	fi
+	if [ "$WT_BOOTED" -eq 1 ]; then drop_boot_session "$session"; fi
+	own_session_or_die "$dir" "$session" "$layout"
+}
+
+# Window id of the session's claude window, created (last) if missing.
+claude_window() {
+	local session=$1 dir=$2 id
+	id=$(tmux list-windows -t "=$session" -F $'#{window_id}\t#{window_name}' \
+		| awk -F'\t' '!found && $2 == "claude" { print $1; found = 1 }')
+	if [ -z "$id" ]; then
+		id=$(tmux new-window -d -P -F '#{window_id}' -t "=$session" -c "$dir" -n claude)
+	fi
+	printf '%s\n' "$id"
+}
+
+# ko_set <worktree> <branch> <base> <pr> <pr url> <ticket>: kickoff placeholders.
+ko_set() {
+	KO_WORKTREE=$1 KO_BRANCH=$2 KO_BASE=$3 KO_PR=$4 KO_PR_URL=$5
+	KO_TICKET=${6:-none found in the branch name}
+}
+
+render_kickoff() {
+	local t
+	t=$(cat "$1")
+	t=${t//"{{BRANCH}}"/"$KO_BRANCH"}
+	t=${t//"{{BASE}}"/"$KO_BASE"}
+	t=${t//"{{WORKTREE}}"/"$KO_WORKTREE"}
+	t=${t//"{{TICKET}}"/"$KO_TICKET"}
+	t=${t//"{{PR}}"/"$KO_PR"}
+	t=${t//"{{PR_URL}}"/"$KO_PR_URL"}
+	printf '%s\n' "$t"
+}
+
+# start_agent <dir> <session> <new|pr>: render that kickoff template (KO_*)
+# into the worktree's git dir and type `$WT_AGENT_CMD "$(cat <file>)"` into
+# the claude window's shell. Returns 1 with the reason in AGENT_ERR.
+start_agent() {
+	local dir=$1 session=$2 kind=$3 tpl win pane cur path file i=0
+	tpl="$(kickoff_dir)/$kind.md"
+	if [ ! -r "$tpl" ]; then
+		AGENT_ERR="kickoff template $tpl not found; no agent started in $session"
+		return 1
+	fi
+	win=$(claude_window "$session" "$dir")
+	pane=$(tmux display-message -p -t "$win" '#{pane_id}')
+	# A shell that is still starting shows its startup commands (env, grep...)
+	# for a moment: only a pane that never shows a shell for ~3s is busy.
+	cur=$(tmux display-message -p -t "$pane" '#{pane_current_command}')
+	while ! is_shell "$cur"; do
+		i=$((i + 1))
+		if [ "$i" -ge 30 ]; then
+			AGENT_ERR="the claude window of $session is already running '$cur'; stop it before starting another agent"
+			return 1
+		fi
+		sleep 0.1
+		cur=$(tmux display-message -p -t "$pane" '#{pane_current_command}')
+	done
+	path=$(tmux display-message -p -t "$pane" '#{pane_current_path}')
+	if ! under_dir "$path" "$dir"; then
+		AGENT_ERR="the claude window of $session is in $path, not $dir; no agent started there"
+		return 1
+	fi
+	file="$(git -C "$dir" rev-parse --absolute-git-dir)/wt-kickoff.md"
+	render_kickoff "$tpl" > "$file"
+	tmux send-keys -t "$pane" -l "$WT_AGENT_CMD \"\$(cat $(shell_quote "$file"))\""
+	tmux send-keys -t "$pane" Enter
+	tmux select-window -t "$win"
+	info "started $WT_AGENT_CMD in $session:claude with the $kind kickoff prompt ($file)"
+}
+
+# Run "$@", killing it after <secs>: a hung kitty socket must not block wt.
+with_timeout() {
+	local secs=$1 pid watcher rc=0; shift
+	"$@" & pid=$!
+	( sleep "$secs"; kill "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+	watcher=$!
+	wait "$pid" 2>/dev/null || rc=$?
+	kill "$watcher" 2>/dev/null || true
+	wait "$watcher" 2>/dev/null || true
+	return "$rc"
+}
+
+kitty_bin() {
+	local b
+	for b in kitten kitty; do
+		if command -v "$b" >/dev/null; then command -v "$b"; return 0; fi
+	done
+	[ -x /Applications/kitty.app/Contents/MacOS/kitten ] \
+		&& printf '%s\n' /Applications/kitty.app/Contents/MacOS/kitten
+}
+
+kitty_rc() {   # kitty_rc <address> <command> [args...]
+	local to=$1; shift
+	with_timeout "$WT_KITTY_TIMEOUT" "$KITTY_BIN" @ --to "$to" "$@"
+}
+
+# First live remote-control address: $WT_KITTY_SOCKET, $KITTY_LISTEN_ON (tmux
+# panes inherit it, possibly from a kitty that has exited), then the newest
+# /tmp/kitty-<pid> socket.
+kitty_address() {
+	local a f
+	for a in "${WT_KITTY_SOCKET:-}" "${KITTY_LISTEN_ON:-}"; do
+		[ -n "$a" ] || continue
+		case $a in *:*) ;; *) a="unix:$a" ;; esac
+		if kitty_rc "$a" ls >/dev/null 2>&1; then printf '%s\n' "$a"; return 0; fi
+	done
+	while IFS= read -r f; do
+		if [ -S "$f" ] && kitty_rc "unix:$f" ls >/dev/null 2>&1; then
+			printf 'unix:%s\n' "$f"; return 0
+		fi
+	done < <(ls -1t /tmp/kitty-* 2>/dev/null || true)
+	return 1
+}
+
+# Id of a kitty window running a tmux client of <session>, as the window's own
+# process or a foreground one (tmux attach typed into its shell). Tabs are
+# found by what their tmux client shows now, since it can switch session.
+kitty_window() {
+	local addr=$1 session=$2 pids
+	pids=$(tmux list-clients -t "=$session:" -F '#{client_pid}' 2>/dev/null | paste -sd, - || true)
+	[ -n "$pids" ] || return 1
+	kitty_rc "$addr" ls 2>/dev/null | perl -MJSON::PP -e '
+		my %pid = map { $_ => 1 } split /,/, shift;
+		my $ls = eval { decode_json(join "", <STDIN>) } or exit 1;
+		for my $w (map { @{$_->{windows} || []} } map { @{$_->{tabs} || []} } @$ls) {
+			for my $p ($w->{pid}, map { $_->{pid} } @{$w->{foreground_processes} || []}) {
+				if (defined $p && $pid{$p}) { print "$w->{id}\n"; exit 0 }
+			}
+		}
+		exit 1' "$pids"
+}
+
+# Focus the kitty window showing <session>, else launch a tab attached to it
+# on this tmux server, titled <title> (default tab_title).
+kitty_tab() {
+	local addr=$1 dir=$2 session=$3 title=${4:-} win sock
+	if win=$(kitty_window "$addr" "$session") \
+		&& kitty_rc "$addr" focus-window --match "id:$win" >/dev/null 2>&1; then
+		info "focused the kitty tab of tmux session $session"
+		OPENED=focused
+		return 0
+	fi
+	sock=$(tmux display-message -p -t "=$session:" '#{socket_path}') || return 1
+	[ -n "$title" ] || title=$(tab_title "$dir")
+	kitty_rc "$addr" launch --type=tab --cwd "$dir" --tab-title "$title" --env TMUX= --env TMUX_PANE= \
+		"$(command -v tmux)" -S "$sock" attach-session -t "=$session:" >/dev/null || return 1
+	info "opened kitty tab $title (tmux session $session)"
+	OPENED=opened
+}
+
+# Session the calling tmux client shows: --client's, else the current client's.
+client_session() {
+	if [ -n "$OPT_CLIENT" ]; then
+		tmux list-clients -F $'#{client_name}\t#{client_session}' 2>/dev/null \
+			| awk -F'\t' -v c="$OPT_CLIENT" '$1 == c { print $2; exit }' || true
+	elif [ -n "${TMUX:-}" ]; then
+		tmux display-message -p '#{client_session}' 2>/dev/null || true
+	fi
+}
+
+# Show the session: nothing to do if the calling client already shows it, else
+# in its kitty tab if kitty remote control is reachable (never switching the
+# calling client), else switch/attach here. Sets OPENED.
+# Session targets end in ":" here and in kitty_*: tmux 3.7 keeps dots in
+# session names, and "=a.b" would mean window a, pane b of the current session.
+open_session() {
+	local dir=$1 session=$2 title=${3:-} addr
+	if [ "$(client_session)" = "$session" ]; then
+		info "already in tmux session $session"
+		OPENED=already
+		return 0
+	fi
+	if [ "$OPT_HERE" -eq 0 ] && [ "${WT_KITTY:-1}" != 0 ] && KITTY_BIN=$(kitty_bin); then
+		if addr=$(kitty_address); then
+			if kitty_tab "$addr" "$dir" "$session" "$title"; then return 0; fi
+			info "warning: could not open a kitty tab for $session; using this terminal"
+		else
+			info "no live kitty remote-control socket (see: wt help); using this terminal"
+			if ps -axo comm= 2>/dev/null | grep '/kitty$' >/dev/null; then
+				info "kitty is running without remote control: quit and reopen kitty once so it picks up listen_on from kitty.conf"
+			fi
+		fi
+	fi
+	OPENED=here
+	if [ -n "$OPT_CLIENT" ]; then
+		tmux switch-client -c "$OPT_CLIENT" -t "=$session:"
+	elif [ -n "${TMUX:-}" ]; then
+		tmux switch-client -t "=$session:"
+	elif [ -t 1 ]; then
+		tmux attach-session -t "=$session:"
+	else
+		info "session ready: tmux attach -t $session"
+		OPENED=ready
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# new / pr / go / kickoff / ls / rm
+# ---------------------------------------------------------------------------
+cmd_new() {
+	parse_args "--no-agent --here" "$@"
+	set -- ${ARGS[@]+"${ARGS[@]}"}
+	local branch=${1:-} base=${2:-} primary name dir session from
+	[ -n "$branch" ] || die "usage: wt new <branch> [base] [--no-agent] [--here]"
+	primary=$(primary_dir)
+	name=$(branch_to_name "$branch")
+	dir="$(wt_root)/$name"
+	[ -e "$dir" ] && die "$dir already exists"
+	mkdir -p "$(wt_root)"
+
+	info "fetching origin"
+	git -C "$primary" fetch --prune origin
+
+	if git -C "$primary" show-ref --verify --quiet "refs/heads/$branch"; then
+		info "worktree for existing local branch $branch"
+		git -C "$primary" worktree add "$dir" "$branch"
+		from="an existing local branch"
+	elif git -C "$primary" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+		info "worktree tracking origin/$branch"
+		git -C "$primary" worktree add --track -b "$branch" "$dir" "origin/$branch"
+		from="origin/$branch"
+	else
+		base=${base:-$(default_base)}
+		info "new branch $branch from $base (push with: git push -u origin $branch)"
+		git -C "$primary" worktree add --no-track -b "$branch" "$dir" "$base"
+		from=$base
+	fi
+
+	cmd_setup "$dir"
+	printf '%s\n' "$from" > "$(git -C "$dir" rev-parse --absolute-git-dir)/wt-base"
+	session=$(session_name "$name")
+	ensure_session "$dir" "$session" agent
+	if agent_wanted; then
+		ko_set "$dir" "$branch" "$from" "" "" "$(ticket_key "$branch")"
+		start_agent "$dir" "$session" new || info "warning: $AGENT_ERR"
+	fi
+	open_session "$dir" "$session"
+}
+
+# PR review worktree: detached at origin/<head>, so it never fights a local
+# branch and is obviously read-only. Named pr-<number>-<branch>.
+cmd_pr() {
+	parse_args "--no-agent --here" "$@"
+	set -- ${ARGS[@]+"${ARGS[@]}"}
+	local number=${1:-} primary pr branch url title name dir session
+	[ -n "$number" ] || die "usage: wt pr <number> [--no-agent] [--here]"
+	command -v gh >/dev/null || die "gh CLI not found (brew install gh)"
+	primary=$(primary_dir)
+
+	info "resolving PR #$number"
+	pr=$(pr_info "$number") || die "could not read PR #$number"
+	IFS=$'\t' read -r number branch url title <<<"$pr"
+	[ -n "$branch" ] || die "could not read the head branch of PR #$number"
+
+	name="pr-$number-$(branch_to_name "$branch")"
+	dir="$(wt_root)/$name"
+	session=$(session_name "$name")
+	if [ -e "$dir" ]; then
+		info "$name already exists (start a review agent there with: wt kickoff $name)"
+		ensure_session "$dir" "$session" plain
+		open_session "$dir" "$session"
+		return
+	fi
+	mkdir -p "$(wt_root)"
+
+	info "fetching $branch"
+	git -C "$primary" fetch origin "$branch"
+	git -C "$primary" worktree add --detach "$dir" "origin/$branch"
+
+	cmd_setup "$dir"
+	info "PR #$number ($branch) ready — detached for review: $dir"
+	ensure_session "$dir" "$session" agent
+	if agent_wanted; then
+		ko_set "$dir" "$branch" "" "$number" "$url" "$(ticket_key "$title" "$branch")"
+		start_agent "$dir" "$session" pr || info "warning: $AGENT_ERR"
+	fi
+	open_session "$dir" "$session"
+}
+
+cmd_go() {
+	parse_args "--here --client" "$@"
+	set -- ${ARGS[@]+"${ARGS[@]}"}
+	local dir session
+	if [ -n "${1:-}" ]; then dir=$(resolve "$1"); else dir=$(pick "switch to") || exit 0; fi
+	session=$(session_name "$(basename "$dir")")
+	ensure_session "$dir" "$session" plain
+	open_session "$dir" "$session"
+}
+
+# Any existing tmux session, worktree or not: select <target> (a window or
+# pane of it) first, so a tab that attaches lands there, then show the session
+# like go does. A session that is not a worktree's gets its name as tab title.
+cmd_tab() {
+	parse_args "--here --client" "$@"
+	set -- ${ARGS[@]+"${ARGS[@]}"}
+	local want=${1:-} target=${2:-} t session dir title=
+	[ -n "$want" ] || die "usage: wt tab <session> [window|pane] [--here] [--client <name>]"
+	case $want in \$*) t=$want ;; *) t="=$want" ;; esac
+	# display-message falls back to another session or pane for a target that
+	# does not exist; has-session and list-panes fail instead.
+	tmux has-session -t "$t:" 2>/dev/null || die "no tmux session '$want'"
+	session=$(tmux display-message -p -t "$t:" '#{session_name}')
+	case $session in *:*) die "tmux session '$session' has a colon in its name, which no tmux target can name: rename it" ;; esac
+	if [ -n "$target" ]; then
+		[ "$(tmux list-panes -t "$target" -F '#{session_name}' 2>/dev/null | awk 'NR == 1' || true)" = "$session" ] \
+			|| die "'$target' is not a window or pane of tmux session $session"
+		tmux select-window -t "$target"
+		tmux select-pane -t "$target"
+	fi
+	dir=$(tmux display-message -p -t "=$session:" '#{session_path}')
+	[ -d "$dir" ] || dir=$HOME
+	[ "$(session_name "$(basename "$dir")")" = "$session" ] || title=$session
+	open_session "$dir" "$session" "$title"
+	printf '%s\n' "$OPENED"
+}
+
+# Start the agent in an existing worktree (after `wt new --no-agent`, or again
+# once a previous agent has exited). pr-<n>-* worktrees get the review prompt.
+cmd_kickoff() {
+	parse_args "" "$@"
+	set -- ${ARGS[@]+"${ARGS[@]}"}
+	local dir name session kind n pr branch url title gitdir from
+	if [ -n "${1:-}" ]; then
+		dir=$(resolve "$1")
+	else
+		dir=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a worktree (usage: wt kickoff [name])"
+	fi
+	[ "$dir" = "$(primary_dir)" ] && die "refusing to start a kickoff agent in the primary checkout"
+	name=$(basename "$dir")
+	session=$(session_name "$name")
+
+	n=$(pr_number "$name")
+	if [ -n "$n" ]; then
+		kind=pr
+		if pr=$(pr_info "$n" 2>/dev/null); then
+			IFS=$'\t' read -r n branch url title <<<"$pr"
+		else
+			info "warning: could not read PR #$n with gh; the prompt will not have its URL"
+			branch=${name#pr-"$n"-} url="unknown (gh pr view $n failed)" title=""
+		fi
+		ko_set "$dir" "$branch" "" "$n" "$url" "$(ticket_key "$title" "$branch")"
+	else
+		kind=new
+		branch=$(git -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null || printf '%s\n' "$name")
+		gitdir=$(git -C "$dir" rev-parse --absolute-git-dir)
+		if [ -s "$gitdir/wt-base" ]; then
+			from=$(cat "$gitdir/wt-base")
+		else
+			from=$(git -C "$dir" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null) \
+				|| from=$(default_base)
+		fi
+		ko_set "$dir" "$branch" "$from" "" "" "$(ticket_key "$branch")"
+	fi
+
+	ensure_session "$dir" "$session" agent
+	start_agent "$dir" "$session" "$kind" || die "$AGENT_ERR"
+}
+
+cmd_ls() {
+	local name path branch session mark primary
+	primary=$(primary_dir)
+	printf '%-3s %-48s %-45s %s\n' "" NAME BRANCH PATH
+	while IFS=$'\t' read -r name path branch; do
+		session=$(session_name "$name")
+		if tmux has-session -t "=$session" 2>/dev/null; then mark="●"; else mark=" "; fi
+		[ "$path" = "$primary" ] && name="$name (primary)"
+		printf '%-3s %-48s %-45s %s\n' "$mark" "$name" "$branch" "$path"
+	done < <(list_all)
+}
+
+cmd_rm() {
+	local force=0 target="" arg dir name session branch primary
+	for arg in "$@"; do
+		case $arg in
+			-f|--force) force=1 ;;
+			*) target=$arg ;;
+		esac
+	done
+	if [ -n "$target" ]; then dir=$(resolve "$target"); else dir=$(pick "remove") || exit 0; fi
+	primary=$(primary_dir)
+	[ "$dir" = "$primary" ] && die "refusing to remove the primary checkout"
+
+	name=$(basename "$dir")
+	session=$(session_name "$name")
+	branch=$(git -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+
+	if [ "$force" -eq 0 ] && [ -n "$(git -C "$dir" status --porcelain)" ]; then
+		die "$dir has uncommitted/untracked changes (wt rm --force to discard)"
+	fi
+
+	show_agent_sessions "$session" || true
+	tmux kill-session -t "=$session" 2>/dev/null && info "killed tmux session $session" || true
+	if [ "$force" -eq 1 ]; then
+		git -C "$primary" worktree remove --force "$dir"
+	else
+		git -C "$primary" worktree remove "$dir"
+	fi
+	info "removed worktree $dir"
+
+	if [ -n "$branch" ] && [ -t 0 ]; then
+		printf 'Delete branch %s? [y/N] ' "$branch"
+		read -r ans
+		if [ "$ans" = "y" ] || [ "$ans" = "Y" ]; then
+			git -C "$primary" branch -d "$branch" 2>/dev/null \
+				|| { printf 'Branch not fully merged. Force delete? [y/N] ' ; read -r ans2
+				     { [ "$ans2" = "y" ] || [ "$ans2" = "Y" ]; } && git -C "$primary" branch -D "$branch"; }
+		fi
+	fi
+}
+
+# ---------------------------------------------------------------------------
+cmd=${1:-help}; shift || true
+case $cmd in
+	new)       cmd_new "$@" ;;
+	pr)        cmd_pr "$@" ;;
+	go|switch) cmd_go "$@" ;;
+	tab)       cmd_tab "$@" ;;
+	kickoff)   cmd_kickoff "$@" ;;
+	ls|list)   cmd_ls ;;
+	rm|remove) cmd_rm "$@" ;;
+	setup)     cmd_setup "$@" ;;
+	sync-env)  cmd_sync_env "$@" ;;
+	env)       cmd_env ;;
+	root)      wt_root ;;
+	path)      [ -n "${1:-}" ] || die "usage: wt path <branch>"; printf '%s/%s\n' "$(wt_root)" "$(branch_to_name "$1")" ;;
+	primary)   primary_dir ;;
+	help|-h|--help) usage ;;
+	*)         die "unknown command '$cmd' (wt help)" ;;
+esac

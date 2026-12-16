@@ -436,3 +436,24 @@ set -g @continuum-restore 'on'
 #
 # "$@"
 # # /!\ do not remove the previous line
+
+# ---------------------------------------------------------------------------
+# git worktrees: <prefix> W opens a picker, then focuses the worktree's kitty
+# tab or opens one on its tmux session (creates it, running nvim, if needed).
+# See ~/work/dotfiles/bin/wt
+# ---------------------------------------------------------------------------
+bind W display-popup -E -w 70% -h 60% -d "#{pane_current_path}" "PATH=\"$HOME/work/dotfiles/bin:$PATH\" wt go"
+
+# ---------------------------------------------------------------------------
+# AI agent sessions: resurrect restores Claude Code / Codex panes as the SAME
+# session. After each save, tmux-agent-sessions swaps the saved command for
+# `claude --resume <id>` / `codex resume <id>`. See
+# ~/work/dotfiles/bin/tmux-agent-sessions (`tmux-agent-sessions ls` to inspect).
+# `cd` matches the `cd '<dir>' && claude ...` form it writes when the agent's
+# cwd differs from the pane's, and the `cd '<dir>' && <wrapper> --resume <id>`
+# form it always writes for a claude started by a wrapper listed in
+# ~/.config/tmux-agent-sessions/wrappers, so no wrapper needs listing here.
+# ---------------------------------------------------------------------------
+set -g @resurrect-processes 'claude codex cd'
+set -g @resurrect-hook-post-save-layout '"$HOME/work/dotfiles/bin/tmux-agent-sessions" rewrite'
+set -g @resurrect-hook-post-restore-all 'tmux set -g @wt-restored 1'
