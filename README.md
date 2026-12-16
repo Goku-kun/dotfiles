@@ -54,7 +54,7 @@ Start `tmux` once. gpakosz's config auto-installs tpm and the plugins listed in 
 
 `wt` gives each branch its own git worktree, tmux session and kitty tab. `wt help` lists every command.
 
-The tmux bindings and the resurrect hook for `wt` and `tmux-agent-sessions` in `.tmux.conf.local` call them from `$HOME/work/dotfiles/bin`. With the repo cloned elsewhere, change that path there.
+The tmux bindings and the resurrect hook for `wt`, `tmux-agent-sessions` and `tmux-pick` in `.tmux.conf.local` call them from `$HOME/work/dotfiles/bin`. With the repo cloned elsewhere, change that path there.
 
     wt new feature/ABC-123-add-thing [base]   # worktree, setup, agent kickoff, kitty tab
     wt pr 42                                  # detached review worktree with a review agent
@@ -90,7 +90,7 @@ Per-machine values go in `${XDG_CONFIG_HOME:-~/.config}/wt/config`, outside this
 
 Tests: `zsh -f tests/wt/tests.zsh`. They use their own tmux server and stub kitten, gh and agent commands.
 
-`wt tab <session> [window|pane]` does the same for any tmux session, worktree or not: it selects the window or pane, then focuses the session's kitty tab or opens one (titled with the session name).
+`wt tab <session> [window|pane]` does the same for any tmux session, worktree or not: it selects the window or pane, then focuses the session's kitty tab or opens one (titled with the session name). The picker below uses it.
 
 ### Agent sessions across tmux restarts (`bin/tmux-agent-sessions`)
 
@@ -103,6 +103,38 @@ If you start claude through a wrapper that passes its own `--settings <file>` (a
 A claude running with that settings file is then restored as `cd '<dir>' && claude-work --resume <id>`, without the `--settings` pair. The line starts with `cd`, so `@resurrect-processes 'claude codex cd'` restores it without listing the wrapper. A wrapper that is a shell function must be defined in the pane's interactive shell.
 
 Tests: `python3 -I tests/tmux-agent-sessions/tests.py`. They fake `ps` and `tmux`, and check what the installed tmux-resurrect would type back.
+
+## Session picker (`bin/tmux-pick`)
+
+`<prefix> S`, or left `Option+s` with no prefix, opens a fuzzy picker in a tmux popup (needs `fzf`). It has two modes, and `ctrl-s` switches between them without closing it:
+
+- **sessions**: every tmux session, most recently used first (the one you're in comes last), each followed by its windows. `*` marks your session and each session's current window, `+` a session shown in another terminal. The preview shows the target window's panes (the active one first), live.
+- **content**: every non-blank line of every pane's screen and scrollback, newest first, with wrapped lines joined. The preview shows the lines around the hit. Start the query with `'` for an exact match.
+
+| Key | Action |
+|---|---|
+| `enter` | switch this terminal's tmux client to the session, window or pane |
+| `ctrl-t` | go to the session's kitty tab (focus it, or open one) and select the window or pane there |
+| `ctrl-s`, `alt-s` | sessions ⇄ content |
+| `ctrl-r` | refresh the list |
+| `esc` | close |
+
+- A content pick puts the pane in copy mode on the matched line and marks it; `q` leaves copy mode. If output has moved the line since the list was made (trimmed history moves lines up), the picker takes the line with the same text nearest above its old position; a line that only starts with or contains that text doesn't count. If the line has left the history, the pane stays out of copy mode and the status line says so.
+- `ctrl-t` goes through `wt tab`. Without kitty remote control it switches this client instead, and the status line says why (`<prefix> ~` shows past messages). Messages about a content pick show in the tab it went to.
+- Claude Code and nvim run on the alternate screen, so tmux holds only what they show, not the transcript. Content mode can't search the rest.
+- The popup isn't a pane, so content mode never lists the picker itself.
+- Content mode captures all panes in one tmux call. With 42 panes holding 5000 lines each (190k lines) the list takes about half a second.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `TMUX_PICK_HISTORY` | `5000` | history lines per pane in content mode (`0`: the screen only). The header says when a pane has more |
+| `TMUX_PICK_ENTER=tab` | unset | `enter` goes to the kitty tab and `ctrl-t` switches here |
+| `TMUX_PICK_WIDTH`, `TMUX_PICK_HEIGHT` | `90%`, `85%` | popup size |
+| `TMUX_PICK_WT` | the `wt` next to `tmux-pick` | `wt` used for `ctrl-t` (`wt tab`) |
+
+The keys run with tmux's global environment, so set these with `set-environment -g` in `.tmux.conf.local`.
+
+Tests: `zsh -f tests/tmux-pick/tests.zsh`. They run their own tmux servers (one of them hosts real clients to type into) and a stub kitten.
 
 ## Editing config
 

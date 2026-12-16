@@ -445,6 +445,16 @@ set -g @continuum-restore 'on'
 bind W display-popup -E -w 70% -h 60% -d "#{pane_current_path}" "PATH=\"$HOME/work/dotfiles/bin:$PATH\" wt go"
 
 # ---------------------------------------------------------------------------
+# fuzzy picker: <prefix> S, or Option+s with no prefix, opens a popup listing
+# every session and window (ctrl-s: the text of every pane instead); enter
+# switches this client, ctrl-t goes to the session's kitty tab (wt tab).
+# run-shell hands over the client that pressed the key (display-popup does not
+# expand formats). See ~/work/dotfiles/bin/tmux-pick
+# ---------------------------------------------------------------------------
+bind S run-shell -b "PATH=\"$HOME/work/dotfiles/bin:$PATH\" tmux-pick popup '#{client_name}'" #!important
+bind -n M-s run-shell -b "PATH=\"$HOME/work/dotfiles/bin:$PATH\" tmux-pick popup '#{client_name}'" #!important
+
+# ---------------------------------------------------------------------------
 # AI agent sessions: resurrect restores Claude Code / Codex panes as the SAME
 # session. After each save, tmux-agent-sessions swaps the saved command for
 # `claude --resume <id>` / `codex resume <id>`. See
