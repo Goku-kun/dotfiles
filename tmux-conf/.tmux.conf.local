@@ -347,7 +347,7 @@ tmux_conf_copy_to_os_clipboard=true
 #set -g history-limit 10000
 
 # start with mouse mode enabled
-#set -g mouse on
+set -g mouse on
 
 # force Vi mode
 #   really you should export VISUAL or EDITOR environment variable, see manual
@@ -366,6 +366,10 @@ tmux_conf_copy_to_os_clipboard=true
 
 # move status line to top
 #set -g status-position top
+
+# Alt+h / Alt+l: previous / next window, no prefix
+bind -n M-h previous-window
+bind -n M-l next-window
 
 
 # -- tpm -----------------------------------------------------------------------
