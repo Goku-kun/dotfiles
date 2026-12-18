@@ -386,12 +386,14 @@ cmd_preview() {
 # ---------------------------------------------------------------------------
 # Put <pane> in copy mode on the line <abs> (see list_content) whose text was
 # <text>, centred and marked; FIND_PL picks the row. Copy mode works on a copy
-# of the pane made on entry (refresh-from-pane remakes it if the pane already
-# was in copy mode), so it is made and read in one tmux call, which no output
-# can come between.
+# of the pane made on entry (refresh-now remakes it if the pane already was in
+# copy mode; tmux before 3.8 calls it refresh-from-pane, and each version
+# ignores the name it doesn't know), so it is made and read in one tmux call,
+# which no output can come between.
 jump() {
 	local pane=$1 abs=$2 text=$3 out hs h row n r
-	out=$(tmux copy-mode -t "$pane" ';' send-keys -X -t "$pane" refresh-from-pane ';' \
+	out=$(tmux copy-mode -t "$pane" ';' send-keys -X -t "$pane" refresh-now ';' \
+		send-keys -X -t "$pane" refresh-from-pane ';' \
 		display-message -p -t "$pane" '#{history_size} #{pane_height}' ';' \
 		capture-pane -p -L -F -N -S - -E - -t "$pane" 2>/dev/null | perl -e "$FIND_PL" "$abs" "$text") || true
 	read -r hs h row <<<"$out"
