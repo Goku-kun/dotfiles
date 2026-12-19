@@ -37,8 +37,35 @@ vim.keymap.set("n", "<leader>fh", builtin.help_tags, { desc = "[f]ind [h]elp" })
 -- find diagnostics
 vim.keymap.set("n", "<leader>fd", builtin.diagnostics, { desc = "[f]ind [d]iagnostics" })
 
--- git commits picker
-vim.keymap.set("n", "<leader>gcp", builtin.git_commits, { desc = "[g]it [c]ommit [p]icker" })
+-- git commits picker: <CR> opens the commit in fugitive, <C-l> opens it with its
+-- files listed below (:CommitFiles, after/plugin/fugitive.lua), <C-o> checks it out
+vim.keymap.set("n", "<leader>gcp", function()
+	builtin.git_commits({
+		attach_mappings = function(_, map)
+			local actions = require("telescope.actions")
+			local state = require("telescope.actions.state")
+			local function open_commit(bufnr)
+				local entry = state.get_selected_entry()
+				if entry == nil then
+					return false
+				end
+				actions.close(bufnr)
+				vim.cmd("Gedit " .. entry.value)
+				return true
+			end
+			actions.select_default:replace(function(bufnr)
+				open_commit(bufnr)
+			end)
+			map({ "i", "n" }, "<C-l>", function(bufnr)
+				if open_commit(bufnr) then
+					vim.cmd("CommitFiles")
+				end
+			end)
+			map({ "i", "n" }, "<C-o>", actions.git_checkout)
+			return true
+		end,
+	})
+end, { desc = "[g]it [c]ommit [p]icker" })
 
 -- git branches picker
 vim.keymap.set("n", "<leader>gbp", builtin.git_branches, { desc = "[g]it [b]ranch [p]icker" })
